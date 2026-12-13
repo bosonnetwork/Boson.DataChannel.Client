@@ -26,6 +26,8 @@
         <!-- Build-time null checking is enabled by the `.nullaway` marker file in this module root
              (see the `nullaway` profile in boson-parent); this narrows the checked packages. -->
         <nullaway.annotatedPackages>io.bosonnetwork.datachannel</nullaway.annotatedPackages>
+        <!-- Exclude @Tag("stress") tests from default builds; opt in via `-Pstress` or `-DexcludedGroups=`. -->
+        <excludedGroups>stress</excludedGroups>
     </properties>
 
     <licenses>
@@ -170,6 +172,12 @@
     </build>
 
     <profiles>
+        <profile>
+            <id>stress</id>
+            <properties>
+                <excludedGroups></excludedGroups>
+            </properties>
+        </profile>
         <profile>
             <id>native-test-macos-arm64</id>
             <activation>

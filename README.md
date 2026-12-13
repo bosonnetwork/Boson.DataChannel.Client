@@ -197,6 +197,9 @@ From the parent `Boson/` reactor (with `boson-quiche` and `boson-ice` snapshots 
 
 ```sh
 mvn -pl clients/data-channel -am verify -Dgpg.skip=true
+
+# Include opt-in @Tag("stress") tests (4,096 concurrent streams across 64 batches):
+mvn -pl clients/data-channel -am test -Pstress -Dtest=DataChannelStressTest -Dsurefire.failIfNoSpecifiedTests=false -Dgpg.skip=true
 ```
 
 Surefire runs with `-Xcheck:jni` enabled and covers:
@@ -205,6 +208,7 @@ Surefire runs with `-Xcheck:jni` enabled and covers:
 - TURN REST credential fetching, self-issued CWT bearer auth, 401 clock-skew retry, `HybridTrustManager` pinning, URI parsing, and no-cache behavior (`BosonIceServerProviderTest`)
 - Ephemeral ECDSA P-256 certificate generation and Boson Ed25519 identity binding verification (`ChannelCertificateTest`)
 - End-to-end QUIC-over-ICE bidirectional/unidirectional streams, 2 MiB tight-window flow-control backpressure, `NetSocket <-> DataStream` full-duplex `pipeTo` tunneling, QUIC datagrams and `DATAGRAM_TOO_LARGE`, `VERIFY_FINGERPRINT` tamper rejection, Ed25519 identity binding pass/fail, simultaneous-open glare convergence, and live relay-only TURN-UDP data transfer + `Lifetime = 0` DELETE (`DataChannelIntegrationTest`)
+- Opt-in (`-Pstress`) high-volume concurrent stream and credit-reuse stress testing (`DataChannelStressTest`)
 
 ## License
 
