@@ -62,12 +62,15 @@ import org.junit.jupiter.api.Test;
 
 import io.bosonnetwork.Id;
 import io.bosonnetwork.crypto.CryptoIdentity;
+import io.bosonnetwork.datachannel.DataChannelTestSupport.InMemorySignalingBus;
 import io.bosonnetwork.ice.CandidateType;
 import io.bosonnetwork.ice.SelectedPair;
 import io.bosonnetwork.ice.TransportType;
 import io.bosonnetwork.utils.StringUtils;
 import io.bosonnetwork.vertx.ContextualFuture;
 
+import static io.bosonnetwork.datachannel.DataChannelTestSupport.await;
+import static io.bosonnetwork.datachannel.DataChannelTestSupport.localNonLoopbackIpv4;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -107,31 +110,6 @@ class DataChannelIntegrationTest {
 		InMemorySignalingBus bus = new InMemorySignalingBus(interceptor);
 		buses.add(bus);
 		return bus;
-	}
-
-	private static InetAddress localNonLoopbackIpv4() {
-		try {
-			var ifaces = java.net.NetworkInterface.getNetworkInterfaces();
-			while (ifaces.hasMoreElements()) {
-				var iface = ifaces.nextElement();
-				if (!iface.isUp() || iface.isLoopback() || iface.isPointToPoint() || iface.isVirtual()) {
-					continue;
-				}
-				var addrs = iface.getInetAddresses();
-				while (addrs.hasMoreElements()) {
-					InetAddress addr = addrs.nextElement();
-					if (addr instanceof java.net.Inet4Address
-							&& !addr.isLoopbackAddress()
-							&& !addr.isLinkLocalAddress()
-							&& !addr.isMulticastAddress()) {
-						return addr;
-					}
-				}
-			}
-			return InetAddress.getLoopbackAddress();
-		} catch (Exception e) {
-			throw new AssertionError(e);
-		}
 	}
 
 	private static DataChannelConfig loopbackConfig() {
@@ -2251,92 +2229,11 @@ class DataChannelIntegrationTest {
 		return result;
 	}
 
-	private static <T> T await(Future<T> future, long timeout, TimeUnit unit) throws Exception {
-		return future.toCompletionStage().toCompletableFuture().get(timeout, unit);
-	}
-
 	private static byte[] sha256(byte[] data) {
 		try {
 			return MessageDigest.getInstance("SHA-256").digest(data);
 		} catch (Exception e) {
 			throw new AssertionError(e);
-		}
-	}
-
-	/**
-	 * In-memory signaling bus that serializes every message through {@link SignalCodec} on the wire
-	 * and delivers asynchronously to simulate real network signaling.
-	 */
-	private static final class InMemorySignalingBus implements AutoCloseable {
-		private final Map<Id, BiConsumer<Id, SignalMessage>> endpoints = new ConcurrentHashMap<>();
-		private final Map<Id, java.util.concurrent.ExecutorService> queues = new ConcurrentHashMap<>();
-		private volatile BiFunction<Id, SignalMessage, SignalMessage> interceptor;
-
-		InMemorySignalingBus() {
-			this(null);
-		}
-
-		InMemorySignalingBus(BiFunction<Id, SignalMessage, SignalMessage> interceptor) {
-			this.interceptor = interceptor;
-		}
-
-		void setInterceptor(BiFunction<Id, SignalMessage, SignalMessage> interceptor) {
-			this.interceptor = interceptor;
-		}
-
-		@Override
-		public void close() {
-			for (java.util.concurrent.ExecutorService q : queues.values()) {
-				q.shutdownNow();
-			}
-			queues.clear();
-			endpoints.clear();
-		}
-
-		SignalingChannel endpoint(Id localId) {
-			return new SignalingChannel() {
-				@Override
-				public CompletableFuture<Void> send(Id remotePeerId, SignalMessage message) {
-					byte[] wire;
-					try {
-						wire = SignalCodec.encode(message);
-					} catch (ChannelException e) {
-						return CompletableFuture.failedFuture(e);
-					}
-					java.util.concurrent.ExecutorService q = queues.computeIfAbsent(remotePeerId,
-							k -> java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-								Thread t = new Thread(r, "signal-bus");
-								t.setDaemon(true);
-								return t;
-							}));
-					q.execute(() -> {
-						SignalMessage decoded;
-						try {
-							decoded = SignalCodec.decode(wire);
-						} catch (ChannelException e) {
-							throw new AssertionError(e);
-						}
-						BiFunction<Id, SignalMessage, SignalMessage> fn = interceptor;
-						if (fn != null) {
-							decoded = fn.apply(localId, decoded);
-							if (decoded == null) {
-								return;
-							}
-						}
-						BiConsumer<Id, SignalMessage> handler = endpoints.get(remotePeerId);
-						if (handler != null) {
-							handler.accept(localId, decoded);
-						}
-					});
-					return CompletableFuture.completedFuture(null);
-				}
-
-				@Override
-				public AutoCloseable onMessage(BiConsumer<Id, SignalMessage> handler) {
-					endpoints.put(localId, handler);
-					return () -> endpoints.remove(localId, handler);
-				}
-			};
 		}
 	}
 
