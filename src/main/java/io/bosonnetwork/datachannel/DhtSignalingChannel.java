@@ -56,6 +56,7 @@ import io.bosonnetwork.crypto.Hash;
 import io.bosonnetwork.crypto.Signature;
 import io.bosonnetwork.ice.CandidateType;
 import io.bosonnetwork.vertx.ContextualFuture;
+import io.bosonnetwork.vertx.VertxContext;
 
 /**
  * Reference {@link SignalingChannel} backed by Boson DHT encrypted mutable values and
@@ -199,7 +200,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 			return ContextualFuture.failedFuture(new ChannelException(
 					ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
 		}
-		return ContextualFuture.ofCaller(context.callOnContext(() -> subscribePeerInternal(remotePeerId)));
+		return ContextualFuture.ofCaller(context.call(() -> subscribePeerInternal(remotePeerId)));
 	}
 
 	private Future<Void> subscribePeerInternal(Id remotePeerId) {
@@ -226,7 +227,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	 */
 	public void unsubscribePeer(Id remotePeerId) {
 		Objects.requireNonNull(remotePeerId, "remotePeerId");
-		context.runOnContext(() -> {
+		context.run(() -> {
 			InboundSlot slot = subscriptions.get(remotePeerId);
 			if (slot != null) {
 				CancellationException cause = new CancellationException();
@@ -245,7 +246,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	 */
 	public void resetInboundSequence(Id remotePeerId) {
 		Objects.requireNonNull(remotePeerId, "remotePeerId");
-		context.runOnContext(() -> {
+		context.run(() -> {
 			InboundSlot slot = subscriptions.get(remotePeerId);
 			if (slot == null) {
 				return;
@@ -266,7 +267,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 			return ContextualFuture.failedFuture(new ChannelException(
 					ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed"));
 		}
-		return ContextualFuture.ofCaller(context.callOnContext(() -> sendInternal(remotePeerId, message)));
+		return ContextualFuture.ofCaller(context.call(() -> sendInternal(remotePeerId, message)));
 	}
 
 	private Future<Void> sendInternal(Id remotePeerId, SignalMessage message) {
@@ -306,18 +307,18 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	@Override
 	public AutoCloseable onMessage(BiConsumer<Id, SignalMessage> listener) {
 		Objects.requireNonNull(listener, "listener");
-		context.runOnContext(() -> {
+		context.run(() -> {
 			if (!closed) {
 				listeners.add(listener);
 			}
 		});
-		return () -> context.runOnContext(() -> listeners.remove(listener));
+		return () -> context.run(() -> listeners.remove(listener));
 	}
 
 	@Override
 	public void close() {
 		closed = true;
-		context.runOnContext(() -> {
+		context.run(() -> {
 			ChannelException closedErr = new ChannelException(
 					ChannelException.ErrorCode.CLOSED, "DhtSignalingChannel is closed");
 			List<InboundSlot> slots = new ArrayList<>(subscriptions.values());
@@ -331,7 +332,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	}
 
 	void runOnContext(Runnable action) {
-		context.runOnContext(action);
+		context.run(action);
 	}
 
 	static byte[] encodeFittingBudget(SignalMessage message) throws ChannelException {
@@ -441,8 +442,8 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 				Id slotId = Id.of(inboundSlot.publicKey().bytes());
 
 				node.subscribeValue(slotId, knownSeq,
-								value -> context.runOnContext(() -> onInboundValue(remotePeerId, value)))
-						.whenComplete((sub, err) -> context.runOnContext(() -> {
+								value -> context.run(() -> onInboundValue(remotePeerId, value)))
+						.whenComplete((sub, err) -> context.run(() -> {
 							if (err != null) {
 								fail(err);
 								return;
@@ -562,7 +563,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 
 		private void seedSlotSequence() {
 			try {
-				node.findValue(identity.getId()).whenComplete((opt, err) -> context.runOnContext(() -> {
+				node.findValue(identity.getId()).whenComplete((opt, err) -> context.run(() -> {
 					try {
 						if (err != null) {
 							log.debug("Initial DHT sequence lookup for slot {} failed (using epoch floor): {}",

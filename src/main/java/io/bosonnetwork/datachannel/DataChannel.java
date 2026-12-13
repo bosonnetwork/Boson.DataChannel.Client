@@ -98,6 +98,7 @@ import io.bosonnetwork.quiche.StreamResult;
 import io.bosonnetwork.quiche.TlsConfig;
 import io.bosonnetwork.utils.MonotonicClock;
 import io.bosonnetwork.vertx.ContextualFuture;
+import io.bosonnetwork.vertx.VertxContext;
 
 /**
  * End-to-end encrypted peer-to-peer QUIC-over-ICE data channel between two Boson peers.
@@ -666,14 +667,14 @@ public final class DataChannel implements AutoCloseable {
 		try {
 			CompletableFuture<List<IceServer>> stage = Objects.requireNonNull(
 					iceServerProvider.getIceServers(), "iceServerProvider returned null");
-			serversFuture = ContextualFuture.toVertxFuture(stage);
+			serversFuture = context.toFuture(stage);
 		} catch (RuntimeException e) {
 			failChannel(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
 					"Failed to fetch ICE servers: " + e.getMessage(), e));
 			return;
 		}
 
-		serversFuture.andThen(ar -> runOnContext(() -> {
+		serversFuture.onComplete(ar -> {
 			if (disposed || state == ChannelState.CLOSING || isClosed()) {
 				return;
 			}
@@ -690,7 +691,7 @@ public final class DataChannel implements AutoCloseable {
 			List<IceServer> servers = ar.result();
 			List<IceServer> serverList = servers == null ? Collections.emptyList() : servers;
 			resolveIceServersAndBindSockets(serverList, initialRemoteCreds);
-		}));
+		});
 	}
 
 	private void resolveIceServersAndBindSockets(List<IceServer> servers,
@@ -755,7 +756,7 @@ public final class DataChannel implements AutoCloseable {
 		allBindings.addAll(hostBindFutures);
 		allBindings.addAll(turnUdpBindFutures);
 
-		Future.join(allBindings).onComplete(ar -> runOnContext(() -> {
+		context.onContext(Future.join(allBindings)).onComplete(ar -> {
 			if (disposed || state == ChannelState.CLOSING || isClosed()) {
 				return;
 			}
@@ -816,7 +817,7 @@ public final class DataChannel implements AutoCloseable {
 			}
 
 			startIceAgent(localSockets, stunServers, turnServers, initialRemoteCreds);
-		}));
+		});
 	}
 
 	private Future<InetSocketAddress> bindUdpSocket(InetAddress ip) {
@@ -971,7 +972,7 @@ public final class DataChannel implements AutoCloseable {
 				flushTrickleBatch();
 				drainIceTransmit(agent, nowNanos());
 				if (!sawWaitUntil) {
-					context.deferOnContext(this::driveIce);
+					context.defer(this::driveIce);
 				}
 			}
 		} catch (IceException e) {
@@ -1004,10 +1005,10 @@ public final class DataChannel implements AutoCloseable {
 		long delayMs = deltaNanos <= 0L ? 1L : Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deltaNanos) + 1L);
 		// Cap maximum timer wait to avoid overflow on far-future deadlines.
 		delayMs = Math.min(delayMs, 60_000L);
-		iceTimerId = vertx.setTimer(delayMs, id -> runOnContext(() -> {
+		iceTimerId = context.setTimer(delayMs, id -> {
 			iceTimerId = -1L;
 			driveIce();
-		}));
+		});
 	}
 
 	private void onLocalCandidateGathered(Candidate candidate) {
@@ -1646,7 +1647,7 @@ public final class DataChannel implements AutoCloseable {
 			stream.flushingWrites = false;
 		}
 		if (acceptedAny && !disposed && stream.writeError == null) {
-			context.deferOnContext(stream::maybeNotifyDrain);
+			context.defer(stream::maybeNotifyDrain);
 		}
 	}
 
@@ -1713,10 +1714,10 @@ public final class DataChannel implements AutoCloseable {
 			return;
 		}
 		long delayMs = Math.max(1L, timeoutMs);
-		quicTimerId = vertx.setTimer(delayMs, id -> runOnContext(() -> {
+		quicTimerId = context.setTimer(delayMs, id -> {
 			quicTimerId = -1L;
 			onQuicTimeout();
-		}));
+		});
 	}
 
 	private void onQuicTimeout() {
@@ -1903,13 +1904,13 @@ public final class DataChannel implements AutoCloseable {
 
 	private void armConnectTimeout() {
 		long timeoutMs = config.getConnectTimeout().toMillis();
-		connectTimerId = vertx.setTimer(timeoutMs, id -> runOnContext(() -> {
+		connectTimerId = context.setTimer(timeoutMs, id -> {
 			connectTimerId = -1L;
 			if (!isConnected() && !isClosed() && state != ChannelState.CLOSING) {
 				failChannel(new ChannelException(ChannelException.ErrorCode.TIMEOUT,
 						"Channel connection timed out after " + timeoutMs + " ms (state=" + state + ")"));
 			}
-		}));
+		});
 	}
 
 	private void armKeepaliveTimer() {
@@ -1917,7 +1918,7 @@ public final class DataChannel implements AutoCloseable {
 		if (intervalMs <= 0L) {
 			return;
 		}
-		keepaliveTimerId = vertx.setPeriodic(intervalMs, id -> runOnContext(() -> {
+		keepaliveTimerId = context.setPeriodic(intervalMs, id -> {
 			Connection conn = quicConn;
 			if (state != ChannelState.CONNECTED || conn == null || disposed || conn.isClosed() || conn.isDraining()) {
 				return;
@@ -1928,7 +1929,7 @@ public final class DataChannel implements AutoCloseable {
 			} catch (QuicheException e) {
 				log.debug("Keepalive sendAckEliciting failed: {}", e.getMessage());
 			}
-		}));
+		});
 	}
 
 	private void failChannel(Throwable cause) {
@@ -1979,10 +1980,10 @@ public final class DataChannel implements AutoCloseable {
 			try {
 				agent.initiateClose(nowNanos());
 				// Bound graceful TURN DELETE wait so unreachable TURN servers cannot stall disposal.
-				closeTimerId = vertx.setTimer(GRACEFUL_CLOSE_TIMEOUT_MS, id -> runOnContext(() -> {
+				closeTimerId = context.setTimer(GRACEFUL_CLOSE_TIMEOUT_MS, id -> {
 					closeTimerId = -1L;
 					finalizeClose();
-				}));
+				});
 				driveIce();
 				return;
 			} catch (RuntimeException e) {
@@ -2113,16 +2114,16 @@ public final class DataChannel implements AutoCloseable {
 	}
 
 	void runOnContext(Runnable action) {
-		context.runOnContext(action);
+		context.run(action);
 	}
 
 	void deferOnContext(Runnable action) {
-		context.deferOnContext(action);
+		context.defer(action);
 	}
 
 	private void cancelTimer(long timerId) {
 		if (timerId >= 0L) {
-			vertx.cancelTimer(timerId);
+			context.cancelTimer(timerId);
 		}
 	}
 
