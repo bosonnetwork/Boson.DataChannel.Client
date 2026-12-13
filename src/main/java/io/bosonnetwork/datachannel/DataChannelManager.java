@@ -47,6 +47,7 @@ import io.bosonnetwork.Id;
 import io.bosonnetwork.crypto.CryptoIdentity;
 import io.bosonnetwork.crypto.Signature;
 import io.bosonnetwork.vertx.ContextualFuture;
+import io.bosonnetwork.vertx.VertxContext;
 
 /**
  * Coordinates outbound and inbound {@link DataChannel} sessions over a {@link SignalingChannel},
@@ -312,7 +313,7 @@ public final class DataChannelManager implements AutoCloseable {
 		if (closed) {
 			return;
 		}
-		context.runOnContext(() -> {
+		runOnContext(() -> {
 			if (closed) {
 				return;
 			}
@@ -888,7 +889,7 @@ public final class DataChannelManager implements AutoCloseable {
 	}
 
 	void runOnContext(Runnable action) {
-		context.runOnContext(action);
+		context.run(action);
 	}
 
 	private static final class PendingOutbound {

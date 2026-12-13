@@ -58,6 +58,7 @@ import io.bosonnetwork.Identity;
 import io.bosonnetwork.crypto.HybridTrustManager;
 import io.bosonnetwork.service.AccessScope;
 import io.bosonnetwork.vertx.ContextualFuture;
+import io.bosonnetwork.vertx.VertxContext;
 import io.bosonnetwork.web.HttpDate;
 import io.bosonnetwork.web.client.AccessTokenSource;
 import io.bosonnetwork.web.client.SelfIssuedAccessTokens;
@@ -162,7 +163,7 @@ public final class BosonIceServerProvider implements IceServerProvider, AutoClos
 					new ChannelException(ChannelException.ErrorCode.CLOSED, "BosonIceServerProvider is closed"));
 		}
 
-		return ContextualFuture.ofCaller(context.callOnContext(() ->
+		return ContextualFuture.ofCaller(context.call(() ->
 				nextToken().compose(token -> sendRequest(token).compose(res -> {
 					// A 401 refusal that blames our clock is retried once with a clock-adjusted token.
 					if (res.statusCode() != 401
@@ -308,7 +309,7 @@ public final class BosonIceServerProvider implements IceServerProvider, AutoClos
 			return;
 		}
 		closed = true;
-		context.runOnContext(httpClient::close);
+		context.run(httpClient::close);
 	}
 
 	/** Builder for {@link BosonIceServerProvider}. */
