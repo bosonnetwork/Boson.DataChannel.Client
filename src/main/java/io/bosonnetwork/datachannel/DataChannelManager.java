@@ -34,7 +34,6 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
 import io.vertx.core.Future;
@@ -1288,41 +1287,10 @@ public final class DataChannelManager implements AutoCloseable {
 		}
 
 		/**
-		 * Registers a synchronous handler invoked for incoming channel offers. Returning a non-null
-		 * {@link DataChannelListener} accepts the channel with the manager's default configuration;
-		 * returning {@code null} rejects it with reason code {@code 1}.
-		 *
-		 * <p>For asynchronous admission (such as interactive user consent), per-offer configuration
-		 * or ALPN selection, answer {@code appData}, or custom rejection reason codes, use
-		 * {@link #incomingOfferHandler(Consumer)} instead. Calling either method replaces any
-		 * previously registered incoming handler.
-		 *
-		 * @param handler synchronous incoming offer handler, or {@code null} to reject all offers
-		 * @return this builder
-		 */
-		public Builder incomingHandler(
-				@Nullable BiFunction<Id, SignalMessage, @Nullable DataChannelListener> handler) {
-			if (handler == null) {
-				this.incomingOfferHandler = null;
-			} else {
-				this.incomingOfferHandler = offer -> {
-					DataChannelListener listener = handler.apply(offer.getRemotePeerId(), offer.getSignalMessage());
-					if (listener != null) {
-						offer.accept(listener);
-					} else {
-						offer.reject(1);
-					}
-				};
-			}
-			return this;
-		}
-
-		/**
-		 * Registers an asynchronous offer admission handler invoked for incoming channel offers.
-		 * The handler may accept or reject the {@link IncomingOffer} immediately or asynchronously
-		 * from any thread; no ICE/TURN/QUIC activity begins until
-		 * {@link IncomingOffer#accept(DataChannelListener)} is called. Calling this method replaces
-		 * any previously registered incoming handler.
+		 * Registers the handler invoked for incoming channel offers. The handler may accept or
+		 * reject the {@link IncomingOffer} synchronously or asynchronously from any thread; no
+		 * ICE, TURN, or QUIC activity begins until {@link IncomingOffer#accept(DataChannelListener)}
+		 * (or one of its overloads) is called.
 		 *
 		 * @param handler incoming offer handler, or {@code null} to reject all offers
 		 * @return this builder
