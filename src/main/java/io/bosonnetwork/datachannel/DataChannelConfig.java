@@ -35,6 +35,9 @@ public final class DataChannelConfig {
 	/** Default QUIC ALPN protocol string. */
 	public static final String DEFAULT_ALPN = SignalMessage.DEFAULT_ALPN;
 
+	/** Default QUIC congestion control algorithm. */
+	public static final CongestionControl DEFAULT_CONGESTION_CONTROL = CongestionControl.CUBIC;
+
 	/** Default overall ICE + QUIC connect timeout. */
 	public static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(30);
 
@@ -66,6 +69,7 @@ public final class DataChannelConfig {
 	public static final int DEFAULT_STREAM_READ_BUFFER_BYTES = 256 * 1024;
 
 	private final String alpn;
+	private final CongestionControl congestionControl;
 	private final Duration connectTimeout;
 	private final Duration idleTimeout;
 	private final Duration keepaliveInterval;
@@ -83,6 +87,7 @@ public final class DataChannelConfig {
 
 	private DataChannelConfig(Builder builder) {
 		this.alpn = builder.alpn;
+		this.congestionControl = builder.congestionControl;
 		this.connectTimeout = builder.connectTimeout;
 		this.idleTimeout = builder.idleTimeout;
 		this.keepaliveInterval = builder.keepaliveInterval;
@@ -117,9 +122,40 @@ public final class DataChannelConfig {
 		return builder().build();
 	}
 
+	/**
+	 * Creates a new {@link Builder} initialized with all values from this configuration.
+	 *
+	 * @return a pre-populated builder
+	 */
+	public Builder toBuilder() {
+		Builder builder = new Builder();
+		builder.alpn = this.alpn;
+		builder.congestionControl = this.congestionControl;
+		builder.connectTimeout = this.connectTimeout;
+		builder.idleTimeout = this.idleTimeout;
+		builder.keepaliveInterval = this.keepaliveInterval;
+		builder.maxOfferAge = this.maxOfferAge;
+		builder.maxBidiStreams = this.maxBidiStreams;
+		builder.maxUniStreams = this.maxUniStreams;
+		builder.initialMaxData = this.initialMaxData;
+		builder.initialMaxStreamData = this.initialMaxStreamData;
+		builder.datagramQueueCapacity = this.datagramQueueCapacity;
+		builder.streamReadBufferBytes = this.streamReadBufferBytes;
+		builder.requireIdentityBinding = this.requireIdentityBinding;
+		builder.trickleIce = this.trickleIce;
+		builder.enableHostCandidates = this.enableHostCandidates;
+		builder.bindAddresses.addAll(this.bindAddresses);
+		return builder;
+	}
+
 	/** @return QUIC ALPN protocol identifier */
 	public String getAlpn() {
 		return alpn;
+	}
+
+	/** @return QUIC congestion control algorithm */
+	public CongestionControl getCongestionControl() {
+		return congestionControl;
 	}
 
 	/** @return overall connect timeout covering signaling, ICE, and QUIC handshake */
@@ -195,6 +231,7 @@ public final class DataChannelConfig {
 	/** Builder for immutable {@link DataChannelConfig} instances. */
 	public static final class Builder {
 		private String alpn = DEFAULT_ALPN;
+		private CongestionControl congestionControl = DEFAULT_CONGESTION_CONTROL;
 		private Duration connectTimeout = DEFAULT_CONNECT_TIMEOUT;
 		private Duration idleTimeout = DEFAULT_IDLE_TIMEOUT;
 		private Duration keepaliveInterval = DEFAULT_KEEPALIVE_INTERVAL;
@@ -224,6 +261,17 @@ public final class DataChannelConfig {
 				throw new IllegalArgumentException("alpn must be non-empty");
 			}
 			this.alpn = alpn;
+			return this;
+		}
+
+		/**
+		 * Sets the QUIC congestion control algorithm (default {@link CongestionControl#CUBIC}).
+		 *
+		 * @param congestionControl congestion control algorithm
+		 * @return this builder
+		 */
+		public Builder congestionControl(CongestionControl congestionControl) {
+			this.congestionControl = Objects.requireNonNull(congestionControl, "congestionControl");
 			return this;
 		}
 

@@ -83,6 +83,7 @@ import io.bosonnetwork.ice.TransmitInfo;
 import io.bosonnetwork.ice.TransportType;
 import io.bosonnetwork.ice.TurnServer;
 import io.bosonnetwork.quiche.Config;
+import io.bosonnetwork.quiche.CongestionControlAlgorithm;
 import io.bosonnetwork.quiche.Connection;
 import io.bosonnetwork.quiche.ConnectionError;
 import io.bosonnetwork.quiche.PacketHeader;
@@ -1311,21 +1312,35 @@ public final class DataChannel implements AutoCloseable {
 				.build();
 
 		Config cfg = new Config(tlsConfig);
-		cfg.setApplicationProtos(alpn);
-		cfg.setMaxSendUdpPayloadSize(QUIC_MAX_SEND_UDP_PAYLOAD);
-		cfg.setMaxRecvUdpPayloadSize(QUIC_MAX_RECV_UDP_PAYLOAD);
-		cfg.discoverPmtu(false);
-		cfg.setMaxIdleTimeout(config.getIdleTimeout().toMillis());
-		cfg.setInitialMaxData(config.getInitialMaxData());
-		cfg.setInitialMaxStreamDataBidiLocal(config.getInitialMaxStreamData());
-		cfg.setInitialMaxStreamDataBidiRemote(config.getInitialMaxStreamData());
-		cfg.setInitialMaxStreamDataUni(config.getInitialMaxStreamData());
-		cfg.setInitialMaxStreamsBidi(config.getMaxBidiStreams());
-		cfg.setInitialMaxStreamsUni(config.getMaxUniStreams());
-		if (config.getDatagramQueueCapacity() > 0) {
-			cfg.enableDgram(true, config.getDatagramQueueCapacity(), config.getDatagramQueueCapacity());
+		try {
+			cfg.setApplicationProtos(alpn);
+			cfg.setCcAlgorithm(toQuicheCongestionControl(config.getCongestionControl()));
+			cfg.setMaxSendUdpPayloadSize(QUIC_MAX_SEND_UDP_PAYLOAD);
+			cfg.setMaxRecvUdpPayloadSize(QUIC_MAX_RECV_UDP_PAYLOAD);
+			cfg.discoverPmtu(false);
+			cfg.setMaxIdleTimeout(config.getIdleTimeout().toMillis());
+			cfg.setInitialMaxData(config.getInitialMaxData());
+			cfg.setInitialMaxStreamDataBidiLocal(config.getInitialMaxStreamData());
+			cfg.setInitialMaxStreamDataBidiRemote(config.getInitialMaxStreamData());
+			cfg.setInitialMaxStreamDataUni(config.getInitialMaxStreamData());
+			cfg.setInitialMaxStreamsBidi(config.getMaxBidiStreams());
+			cfg.setInitialMaxStreamsUni(config.getMaxUniStreams());
+			if (config.getDatagramQueueCapacity() > 0) {
+				cfg.enableDgram(true, config.getDatagramQueueCapacity(), config.getDatagramQueueCapacity());
+			}
+			return cfg;
+		} catch (RuntimeException | Error e) {
+			cfg.close();
+			throw e;
 		}
-		return cfg;
+	}
+
+	private static CongestionControlAlgorithm toQuicheCongestionControl(CongestionControl algorithm) {
+		return switch (algorithm) {
+			case CUBIC -> CongestionControlAlgorithm.CUBIC;
+			case RENO -> CongestionControlAlgorithm.RENO;
+			case BBR2 -> CongestionControlAlgorithm.BBR2_GCONGESTION;
+		};
 	}
 
 	private boolean handleIncomingQuicPacket(ByteBuffer pkt) {
