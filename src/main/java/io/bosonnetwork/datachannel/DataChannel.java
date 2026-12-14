@@ -145,6 +145,7 @@ public final class DataChannel implements AutoCloseable {
 	private final boolean offerer;
 	private final long tieBreaker;
 	private final DataChannelConfig config;
+	private final byte @Nullable [] localAppData;
 	private final SignalingChannel signaling;
 	private final IceServerProvider iceServerProvider;
 	private final DataChannelListener listener;
@@ -166,6 +167,7 @@ public final class DataChannel implements AutoCloseable {
 	private volatile ChannelState state = ChannelState.NEW;
 	private volatile @Nullable SelectedPair selectedPair;
 	private volatile long cachedMaxDatagramSize = -1L;
+	private volatile byte @Nullable [] remoteAppData;
 
 	private final Promise<DataChannel> readyPromise;
 	private final Promise<Void> closePromise;
@@ -214,7 +216,8 @@ public final class DataChannel implements AutoCloseable {
 
 	DataChannel(Vertx vertx, CryptoIdentity deviceIdentity, Id remotePeerId, String sessionId,
 				boolean offerer, long tieBreaker,
-				DataChannelConfig config, SignalingChannel signaling,
+				DataChannelConfig config, byte @Nullable [] localAppData,
+				SignalingChannel signaling,
 				IceServerProvider iceServerProvider, DataChannelListener listener,
 				@Nullable Consumer<DataChannel> onTerminateCallback) throws ChannelException {
 		this.context = VertxContext.ofNew(vertx);
@@ -227,6 +230,15 @@ public final class DataChannel implements AutoCloseable {
 		this.offerer = offerer;
 		this.tieBreaker = tieBreaker;
 		this.config = Objects.requireNonNull(config, "config");
+		if (localAppData == null || localAppData.length == 0) {
+			this.localAppData = null;
+		} else {
+			if (localAppData.length > SignalMessage.MAX_APP_DATA_BYTES) {
+				throw new IllegalArgumentException("appData length " + localAppData.length
+						+ " exceeds maximum of " + SignalMessage.MAX_APP_DATA_BYTES + " bytes");
+			}
+			this.localAppData = localAppData.clone();
+		}
 		this.signaling = Objects.requireNonNull(signaling, "signaling");
 		this.iceServerProvider = Objects.requireNonNull(iceServerProvider, "iceServerProvider");
 		this.listener = Objects.requireNonNull(listener, "listener");
@@ -292,6 +304,27 @@ public final class DataChannel implements AutoCloseable {
 	/** @return the negotiated QUIC ALPN protocol string */
 	public String getAlpn() {
 		return negotiatedAlpn;
+	}
+
+	/**
+	 * Returns a defensive copy of the optional opaque application data sent by this peer in its
+	 * initial {@link SignalType#OFFER} or {@link SignalType#ANSWER}, or {@code null} if none was sent.
+	 *
+	 * @return local application data bytes, or {@code null}
+	 */
+	public byte @Nullable [] getLocalAppData() {
+		return localAppData != null ? localAppData.clone() : null;
+	}
+
+	/**
+	 * Returns a defensive copy of the optional opaque application data received from the remote peer
+	 * in its {@link SignalType#OFFER} or {@link SignalType#ANSWER}, or {@code null} if none was received.
+	 *
+	 * @return remote application data bytes, or {@code null}
+	 */
+	public byte @Nullable [] getRemoteAppData() {
+		byte[] data = remoteAppData;
+		return data != null ? data.clone() : null;
 	}
 
 	/**
@@ -539,6 +572,7 @@ public final class DataChannel implements AutoCloseable {
 				return;
 			}
 			remoteCertFingerprint = remoteFp;
+			remoteAppData = offer.getAppData();
 			pendingRemoteCandidates.addAll(offer.getCandidates());
 			if (offer.isEndOfCandidates()) {
 				pendingRemoteEndOfCandidates = true;
@@ -610,6 +644,7 @@ public final class DataChannel implements AutoCloseable {
 			return;
 		}
 		remoteCertFingerprint = remoteFp;
+		remoteAppData = answer.getAppData();
 		try {
 			quicConfig = buildQuicConfig(remoteFp, config.getAlpn());
 		} catch (RuntimeException e) {
@@ -1068,7 +1103,8 @@ public final class DataChannel implements AutoCloseable {
 				.certFingerprint(localCertificate.getSha256Fingerprint())
 				.candidates(bufferedLocalCandidates)
 				.endOfCandidates(localGatheringComplete)
-				.alpn(negotiatedAlpn);
+				.alpn(negotiatedAlpn)
+				.appData(localAppData);
 		if (offerer) {
 			builder.tieBreaker(tieBreaker)
 					.createdAt(System.currentTimeMillis() / 1000L);

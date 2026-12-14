@@ -23,6 +23,7 @@
 package io.bosonnetwork.datachannel;
 
 import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -253,12 +254,15 @@ public final class DataChannelConfig {
 		/**
 		 * Sets the QUIC ALPN protocol identifier.
 		 *
-		 * @param alpn non-empty ALPN string
+		 * @param alpn non-empty ALPN string (at most {@value SignalMessage#MAX_ALPN_BYTES} UTF-8 bytes)
 		 * @return this builder
 		 */
 		public Builder alpn(String alpn) {
-			if (Objects.requireNonNull(alpn, "alpn").isEmpty()) {
-				throw new IllegalArgumentException("alpn must be non-empty");
+			Objects.requireNonNull(alpn, "alpn");
+			byte[] utf8 = alpn.getBytes(StandardCharsets.UTF_8);
+			if (utf8.length == 0 || utf8.length > SignalMessage.MAX_ALPN_BYTES) {
+				throw new IllegalArgumentException(
+						"alpn length must be between 1 and " + SignalMessage.MAX_ALPN_BYTES + " UTF-8 bytes");
 			}
 			this.alpn = alpn;
 			return this;

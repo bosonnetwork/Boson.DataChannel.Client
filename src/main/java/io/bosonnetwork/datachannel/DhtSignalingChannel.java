@@ -361,21 +361,11 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 				dropIdx = trimmed.size() - 1;
 			}
 			trimmed.remove(dropIdx);
-			SignalMessage.Builder b = SignalMessage.builder(message.getType(), message.getSessionId())
-					.version(message.getVersion())
+			SignalMessage reduced = message.toBuilder()
+					.clearCandidates()
 					.candidates(trimmed)
-					.endOfCandidates(message.isEndOfCandidates())
-					.alpn(message.getAlpn())
-					.tieBreaker(message.getTieBreaker())
-					.reasonCode(message.getReasonCode())
-					.createdAt(message.getCreatedAt());
-			if (message.getIceUfrag() != null && message.getIcePassword() != null) {
-				b.iceCredentials(message.getIceUfrag(), message.getIcePassword());
-			}
-			if (message.getCertFingerprint() != null) {
-				b.certFingerprint(message.getCertFingerprint());
-			}
-			encoded = SignalCodec.encode(b.build());
+					.build();
+			encoded = SignalCodec.encode(reduced);
 			if (encoded.length <= MAX_PLAINTEXT_BYTES) {
 				return encoded;
 			}
@@ -620,20 +610,11 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 			if (baseSessionMessage != null) {
 				accumulatedCandidates.addAll(incoming.getCandidates());
 				endOfCandidates = endOfCandidates || incoming.isEndOfCandidates();
-				SignalMessage.Builder b = SignalMessage.builder(baseSessionMessage.getType(), baseSessionMessage.getSessionId())
-						.version(baseSessionMessage.getVersion())
+				return baseSessionMessage.toBuilder()
+						.clearCandidates()
 						.candidates(new ArrayList<>(accumulatedCandidates))
 						.endOfCandidates(endOfCandidates)
-						.alpn(baseSessionMessage.getAlpn())
-						.tieBreaker(baseSessionMessage.getTieBreaker())
-						.createdAt(baseSessionMessage.getCreatedAt());
-				if (baseSessionMessage.getIceUfrag() != null && baseSessionMessage.getIcePassword() != null) {
-					b.iceCredentials(baseSessionMessage.getIceUfrag(), baseSessionMessage.getIcePassword());
-				}
-				if (baseSessionMessage.getCertFingerprint() != null) {
-					b.certFingerprint(baseSessionMessage.getCertFingerprint());
-				}
-				return b.build();
+						.build();
 			}
 			return incoming;
 		}

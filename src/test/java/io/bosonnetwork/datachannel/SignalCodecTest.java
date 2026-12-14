@@ -41,6 +41,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -287,5 +288,134 @@ class SignalCodecTest {
 		assertThrows(IllegalArgumentException.class, () -> SignalMessage.builder(SignalType.CLOSE, "short7"));
 		assertThrows(IllegalArgumentException.class, () -> SignalMessage.builder(
 				SignalType.CLOSE, "a".repeat(SignalMessage.MAX_SESSION_ID_LENGTH + 1)));
+	}
+
+	@Test
+	void appDataRoundTripsOnOfferAndAnswerAndValidatesLimits() throws Exception {
+		String sessionId = StringUtils.random(16);
+		byte[] fp = fillBytes(32, 51);
+		byte[] offerAppData = fillBytes(SignalMessage.MAX_APP_DATA_BYTES, 73);
+		byte[] answerAppData = "{\"mode\":\"reverse\",\"port\":54321}".getBytes(StandardCharsets.UTF_8);
+
+		byte[] mutableInput = offerAppData.clone();
+		SignalMessage offer = SignalMessage.builder(SignalType.OFFER, sessionId)
+				.iceCredentials("ufragApp", "passwordApp1234567890123")
+				.certFingerprint(fp)
+				.alpn("boson-tunnel/1")
+				.tieBreaker(777L)
+				.appData(mutableInput)
+				.build();
+		mutableInput[0] ^= (byte) 0xFF;
+		assertArrayEquals(offerAppData, offer.getAppData());
+
+		byte[] returned = offer.getAppData();
+		returned[0] ^= (byte) 0xFF;
+		assertArrayEquals(offerAppData, offer.getAppData());
+
+		SignalMessage decodedOffer = SignalCodec.decode(SignalCodec.encode(offer));
+		assertEquals(offer, decodedOffer);
+		assertEquals(offer.hashCode(), decodedOffer.hashCode());
+		assertArrayEquals(offerAppData, decodedOffer.getAppData());
+
+		SignalMessage answer = SignalMessage.builder(SignalType.ANSWER, sessionId)
+				.iceCredentials("ansUfrag", "ansPassword1234567890123")
+				.certFingerprint(fp)
+				.alpn("boson-tunnel/1")
+				.appData(answerAppData)
+				.build();
+		SignalMessage decodedAnswer = SignalCodec.decode(SignalCodec.encode(answer));
+		assertEquals(answer, decodedAnswer);
+		assertArrayEquals(answerAppData, decodedAnswer.getAppData());
+
+		// Empty byte[] normalizes to null and adds zero wire overhead.
+		SignalMessage emptyAppData = SignalMessage.builder(SignalType.OFFER, sessionId)
+				.iceCredentials("ufragApp", "passwordApp1234567890123")
+				.certFingerprint(fp)
+				.appData(new byte[0])
+				.build();
+		SignalMessage nullAppData = SignalMessage.builder(SignalType.OFFER, sessionId)
+				.iceCredentials("ufragApp", "passwordApp1234567890123")
+				.certFingerprint(fp)
+				.build();
+		assertNull(emptyAppData.getAppData());
+		assertEquals(nullAppData, emptyAppData);
+		assertEquals(SignalCodec.encode(nullAppData).length, SignalCodec.encode(emptyAppData).length);
+
+		// Builder rejects oversized appData, oversized ALPN, and appData on CANDIDATES/CLOSE.
+		assertThrows(IllegalArgumentException.class, () -> SignalMessage.builder(SignalType.OFFER, sessionId)
+				.appData(new byte[SignalMessage.MAX_APP_DATA_BYTES + 1]));
+		assertThrows(IllegalArgumentException.class, () -> SignalMessage.builder(SignalType.OFFER, sessionId)
+				.alpn("a".repeat(SignalMessage.MAX_ALPN_BYTES + 1)));
+		assertThrows(IllegalArgumentException.class, () -> SignalMessage.builder(SignalType.CANDIDATES, sessionId)
+				.appData(new byte[]{1, 2, 3})
+				.build());
+		assertThrows(IllegalArgumentException.class, () -> SignalMessage.builder(SignalType.CLOSE, sessionId)
+				.appData(new byte[]{1, 2, 3})
+				.build());
+
+		// Raw CBOR with oversized appData (> 256 bytes) is rejected with SIGNALING_ERROR.
+		byte[] sidBytes = sessionId.getBytes(StandardCharsets.UTF_8);
+		byte[] ufragBytes = "ufragApp".getBytes(StandardCharsets.UTF_8);
+		byte[] pwdBytes = "passwordApp1234567890123".getBytes(StandardCharsets.UTF_8);
+		java.io.ByteArrayOutputStream rawOversized = new java.io.ByteArrayOutputStream();
+		rawOversized.write(0xA7); // map(7)
+		rawOversized.write(0x00); rawOversized.write(0x01); // 0: version=1
+		rawOversized.write(0x01); rawOversized.write(0x01); // 1: OFFER
+		rawOversized.write(0x02); rawOversized.write(0x60 + sidBytes.length); rawOversized.writeBytes(sidBytes);
+		rawOversized.write(0x03); rawOversized.write(0x60 + ufragBytes.length); rawOversized.writeBytes(ufragBytes);
+		rawOversized.write(0x04); rawOversized.write(0x78); rawOversized.write(pwdBytes.length); rawOversized.writeBytes(pwdBytes);
+		rawOversized.write(0x05); rawOversized.write(0x58); rawOversized.write(fp.length); rawOversized.writeBytes(fp);
+		rawOversized.write(0x0C); // 12: appData
+		rawOversized.write(0x59); rawOversized.write(0x01); rawOversized.write(0x01); // bytes(257)
+		rawOversized.writeBytes(new byte[SignalMessage.MAX_APP_DATA_BYTES + 1]);
+		ChannelException overErr = assertThrows(ChannelException.class,
+				() -> SignalCodec.decode(rawOversized.toByteArray()));
+		assertEquals(ChannelException.ErrorCode.SIGNALING_ERROR, overErr.getCode());
+
+		// Raw CBOR with appData on CLOSE is rejected with SIGNALING_ERROR.
+		java.io.ByteArrayOutputStream rawCloseAppData = new java.io.ByteArrayOutputStream();
+		rawCloseAppData.write(0xA4); // map(4)
+		rawCloseAppData.write(0x00); rawCloseAppData.write(0x01);
+		rawCloseAppData.write(0x01); rawCloseAppData.write(0x04); // CLOSE
+		rawCloseAppData.write(0x02); rawCloseAppData.write(0x60 + sidBytes.length); rawCloseAppData.writeBytes(sidBytes);
+		rawCloseAppData.write(0x0C); rawCloseAppData.write(0x42); rawCloseAppData.write(0xAA); rawCloseAppData.write(0xBB);
+		ChannelException closeErr = assertThrows(ChannelException.class,
+				() -> SignalCodec.decode(rawCloseAppData.toByteArray()));
+		assertEquals(ChannelException.ErrorCode.SIGNALING_ERROR, closeErr.getCode());
+	}
+
+	@Test
+	void toBuilderPreservesAllFieldsAndClearCandidatesReplacesList() throws Exception {
+		String sessionId = StringUtils.random(16);
+		byte[] fp = fillBytes(32, 88);
+		byte[] appData = fillBytes(48, 91);
+		SignalCandidate c1 = new SignalCandidate(1, CandidateType.HOST, TransportType.UDP, 2130706431L,
+				new InetSocketAddress(InetAddress.getByName("192.0.2.10"), 5000));
+		SignalCandidate c2 = new SignalCandidate(1, CandidateType.SERVER_REFLEXIVE, TransportType.UDP, 1694498815L,
+				new InetSocketAddress(InetAddress.getByName("203.0.113.10"), 6000));
+
+		SignalMessage original = SignalMessage.builder(SignalType.OFFER, sessionId)
+				.iceCredentials("ufragOrig", "passwordOrig123456789012")
+				.certFingerprint(fp)
+				.addCandidate(c1)
+				.endOfCandidates(true)
+				.alpn("boson-tunnel/1")
+				.tieBreaker(424242L)
+				.createdAt(1_760_000_555L)
+				.appData(appData)
+				.build();
+
+		assertEquals(original, original.toBuilder().build());
+
+		SignalMessage replaced = original.toBuilder()
+				.clearCandidates()
+				.addCandidate(c2)
+				.build();
+		assertEquals(List.of(c1), original.getCandidates());
+		assertEquals(List.of(c2), replaced.getCandidates());
+		assertEquals(original.getAlpn(), replaced.getAlpn());
+		assertEquals(original.getTieBreaker(), replaced.getTieBreaker());
+		assertEquals(original.getCreatedAt(), replaced.getCreatedAt());
+		assertArrayEquals(appData, replaced.getAppData());
 	}
 }

@@ -51,6 +51,7 @@ import com.fasterxml.jackson.dataformat.cbor.CBORParser;
  *   <li>{@code 9}: tieBreaker ({@code long}, omitted when {@code 0})</li>
  *   <li>{@code 10}: reasonCode ({@code int}, omitted when {@code 0})</li>
  *   <li>{@code 11}: createdAt ({@code long}, Unix epoch seconds, omitted when {@code 0})</li>
+ *   <li>{@code 12}: appData ({@code byte[]}, optional, at most {@value SignalMessage#MAX_APP_DATA_BYTES} bytes, OFFER/ANSWER only)</li>
  * </ul>
  */
 public final class SignalCodec {
@@ -66,6 +67,7 @@ public final class SignalCodec {
 	private static final int KEY_TIE_BREAKER = 9;
 	private static final int KEY_REASON_CODE = 10;
 	private static final int KEY_CREATED_AT = 11;
+	private static final int KEY_APP_DATA = 12;
 
 	private static final int MAX_CANDIDATES = 64;
 	private static final BigInteger MAX_UNSIGNED_LONG = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
@@ -114,6 +116,10 @@ public final class SignalCodec {
 					entries++;
 				}
 				if (message.getCreatedAt() != 0L) {
+					entries++;
+				}
+				byte[] appData = message.getAppData();
+				if (appData != null) {
 					entries++;
 				}
 
@@ -185,6 +191,11 @@ public final class SignalCodec {
 					gen.writeNumber(message.getCreatedAt());
 				}
 
+				if (appData != null) {
+					gen.writeFieldId(KEY_APP_DATA);
+					gen.writeBinary(appData);
+				}
+
 				gen.writeEndObject();
 			}
 			return baos.toByteArray();
@@ -225,6 +236,7 @@ public final class SignalCodec {
 			long tieBreaker = 0L;
 			int reasonCode = 0;
 			long createdAt = 0L;
+			byte[] appData = null;
 
 			while (parser.nextToken() != JsonToken.END_OBJECT) {
 				if (parser.currentToken() != JsonToken.FIELD_NAME) {
@@ -309,6 +321,15 @@ public final class SignalCodec {
 									"createdAt must be non-negative");
 						}
 					}
+					case KEY_APP_DATA -> {
+						expectToken(val, JsonToken.VALUE_EMBEDDED_OBJECT, "appData");
+						appData = parser.getBinaryValue();
+						if (appData.length > SignalMessage.MAX_APP_DATA_BYTES) {
+							throw new ChannelException(ChannelException.ErrorCode.SIGNALING_ERROR,
+									"appData exceeds maximum length of "
+											+ SignalMessage.MAX_APP_DATA_BYTES + " bytes");
+						}
+					}
 					default -> parser.skipChildren();
 				}
 			}
@@ -339,6 +360,9 @@ public final class SignalCodec {
 			}
 			if (fingerprint != null) {
 				builder.certFingerprint(fingerprint);
+			}
+			if (appData != null) {
+				builder.appData(appData);
 			}
 			return builder.build();
 		} catch (ChannelException e) {

@@ -237,7 +237,7 @@ public final class DataChannelManager implements AutoCloseable {
 
 			DataChannel created = new DataChannel(
 					context.vertx(), deviceIdentity, pending.remotePeerId, sessionId,
-					true, tieBreaker, config,
+					true, tieBreaker, config, null,
 					signaling, iceServerProvider, pending.listener,
 					ch -> runOnContext(() -> channelsBySession.remove(sessionId, ch)));
 			channel = created;
@@ -509,7 +509,7 @@ public final class DataChannelManager implements AutoCloseable {
 														  SignalMessage offer, DataChannelListener listener) throws ChannelException {
 		DataChannel answerer = new DataChannel(
 				context.vertx(), deviceIdentity, fromPeerId, offer.getSessionId(),
-				false, 0L, config,
+				false, 0L, config, null,
 				signaling, iceServerProvider, listener,
 				ch -> runOnContext(() -> channelsBySession.remove(sessionId, ch)));
 		DataChannel existing = channelsBySession.putIfAbsent(sessionId, answerer);
@@ -871,20 +871,11 @@ public final class DataChannelManager implements AutoCloseable {
 					merged.add(c);
 				}
 			}
-			SignalMessage.Builder b = SignalMessage.builder(offer.getType(), offer.getSessionId())
-					.version(offer.getVersion())
+			this.offer = offer.toBuilder()
+					.clearCandidates()
 					.candidates(merged)
 					.endOfCandidates(offer.isEndOfCandidates() || update.isEndOfCandidates())
-					.alpn(offer.getAlpn())
-					.tieBreaker(offer.getTieBreaker())
-					.createdAt(offer.getCreatedAt());
-			if (offer.getIceUfrag() != null && offer.getIcePassword() != null) {
-				b.iceCredentials(offer.getIceUfrag(), offer.getIcePassword());
-			}
-			if (offer.getCertFingerprint() != null) {
-				b.certFingerprint(offer.getCertFingerprint());
-			}
-			this.offer = b.build();
+					.build();
 		}
 	}
 

@@ -763,6 +763,65 @@ class DhtSignalingChannelTest {
 		}
 	}
 
+	@Test
+	void preservesAppDataAcrossSnapshotCoalescingAndBudgetTrimming() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		FakeDhtNode dht = new FakeDhtNode(vertx);
+		var aliceToBobSlot = new CryptoIdentity(
+				DhtSignalingChannel.deriveSlotKeyPair(alice, bob.getId(), alice.getId(), bob.getId()));
+
+		String sessionId = StringUtils.random(16);
+		byte[] fp = fillBytes(32, 61);
+		byte[] appData = fillBytes(96, 13);
+
+		SignalCandidate initial = new SignalCandidate(1, CandidateType.HOST, TransportType.UDP, 2130706431L,
+				new InetSocketAddress(InetAddress.getByName("192.0.2.10"), 5000));
+		List<SignalCandidate> manyTrickled = new ArrayList<>();
+		for (int i = 0; i < 40; i++) {
+			manyTrickled.add(new SignalCandidate(1, CandidateType.HOST, TransportType.UDP, 2000000000L - i,
+					new InetSocketAddress(InetAddress.getByName("2001:db8::" + (i + 1)), 10000 + i)));
+		}
+		SignalCandidate relayed = new SignalCandidate(1, CandidateType.RELAYED, TransportType.UDP, 16777215L,
+				new InetSocketAddress(InetAddress.getByName("198.51.100.10"), 49152));
+		manyTrickled.add(relayed);
+
+		try (DhtSignalingChannel ch = new DhtSignalingChannel(
+				vertx, dht.asNode(), alice, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 10L)) {
+			SignalMessage offer = SignalMessage.builder(SignalType.OFFER, sessionId)
+					.iceCredentials("ufragMeta", "passwordMeta123456789012")
+					.certFingerprint(fp)
+					.alpn("boson-tunnel/1")
+					.addCandidate(initial)
+					.tieBreaker(555L)
+					.appData(appData)
+					.build();
+			ch.send(bob.getId(), offer).get(5, TimeUnit.SECONDS);
+
+			SignalMessage trickle = SignalMessage.builder(SignalType.CANDIDATES, sessionId)
+					.candidates(manyTrickled)
+					.endOfCandidates(true)
+					.build();
+			ch.send(bob.getId(), trickle).get(5, TimeUnit.SECONDS);
+
+			Value stored = dht.stored.get(aliceToBobSlot.getId());
+			assertNotNull(stored);
+			byte[] plain = stored.decryptData(bob);
+			assertTrue(plain.length <= Value.MAX_ENCRYPTED_DATA_BYTES - io.bosonnetwork.crypto.CryptoBox.MAC_BYTES);
+
+			SignalMessage decoded = SignalCodec.decode(plain);
+			assertEquals(SignalType.OFFER, decoded.getType());
+			assertEquals("boson-tunnel/1", decoded.getAlpn());
+			assertArrayEquals(appData, decoded.getAppData(),
+					"appData must survive DHT snapshot coalescing and candidate budget trimming");
+			assertTrue(decoded.isEndOfCandidates());
+			assertTrue(decoded.getCandidates().contains(relayed),
+					"Relayed fallback candidate must remain protected during budget trimming");
+			assertTrue(decoded.getCandidates().size() < manyTrickled.size() + 1,
+					"Excess candidates should have been trimmed to fit DHT budget");
+		}
+	}
+
 	private static Value encryptedValue(CryptoIdentity slotIdentity, Id recipient, int seq, SignalMessage msg)
 			throws ChannelException {
 		return Value.encryptedBuilder()

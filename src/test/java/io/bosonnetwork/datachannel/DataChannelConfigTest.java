@@ -67,6 +67,11 @@ class DataChannelConfigTest {
 
 		assertThrows(NullPointerException.class,
 				() -> DataChannelConfig.builder().congestionControl(null));
+
+		String maxAlpn = "a".repeat(SignalMessage.MAX_ALPN_BYTES);
+		assertEquals(maxAlpn, DataChannelConfig.builder().alpn(maxAlpn).build().getAlpn());
+		assertThrows(IllegalArgumentException.class,
+				() -> DataChannelConfig.builder().alpn("a".repeat(SignalMessage.MAX_ALPN_BYTES + 1)));
 	}
 
 	@Test
