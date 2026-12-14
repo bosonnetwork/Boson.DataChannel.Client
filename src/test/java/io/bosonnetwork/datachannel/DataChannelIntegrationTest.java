@@ -2212,6 +2212,62 @@ class DataChannelIntegrationTest {
 		}
 	}
 
+	@Test
+	void congestionControlAlgorithmsConnectAndTransferData() throws Exception {
+		byte[] payload = new byte[64 * 1024];
+		new Random(20261214L).nextBytes(payload);
+		byte[] expectedHash = sha256(payload);
+
+		CongestionControl[] algos = CongestionControl.values();
+		for (int i = 0; i < algos.length; i++) {
+			CongestionControl aliceAlgo = algos[i];
+			CongestionControl bobAlgo = algos[(i + 1) % algos.length];
+			CryptoIdentity alice = new CryptoIdentity();
+			CryptoIdentity bob = new CryptoIdentity();
+			InMemorySignalingBus bus = newBus();
+
+			DataChannelConfig aliceCfg = loopbackConfig().toBuilder()
+					.congestionControl(aliceAlgo)
+					.build();
+			DataChannelConfig bobCfg = loopbackConfig().toBuilder()
+					.congestionControl(bobAlgo)
+					.build();
+
+			try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
+					.userId(alice.getId())
+					.deviceIdentity(alice)
+					.config(aliceCfg)
+					.build();
+				DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
+						.userId(bob.getId())
+						.deviceIdentity(bob)
+						.config(bobCfg)
+						.incomingHandler((from, offer) -> new DataChannelListener() {
+							@Override
+							public void onStream(DataChannel channel, DataStream stream) {
+								stream.pipeTo(stream);
+							}
+						})
+						.build()) {
+
+				DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {})
+						.get(15, TimeUnit.SECONDS);
+				assertEquals(ChannelState.CONNECTED, aliceCh.getState());
+
+				DataStream stream = aliceCh.openStream().get(5, TimeUnit.SECONDS);
+				CompletableFuture<byte[]> echoed = readAllStream(stream);
+				await(stream.end(Buffer.buffer(payload)), 10, TimeUnit.SECONDS);
+
+				assertArrayEquals(expectedHash, sha256(echoed.get(15, TimeUnit.SECONDS)),
+						"Echoed payload mismatch for congestion control " + aliceAlgo + " <-> " + bobAlgo);
+
+				aliceCh.close(0L, "done").get(5, TimeUnit.SECONDS);
+				aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+				bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+			}
+		}
+	}
+
 	// ---- Test helpers ---------------------------------------------------------------------------
 
 	private static void awaitManagerContext(DataChannelManager manager) throws InterruptedException {
