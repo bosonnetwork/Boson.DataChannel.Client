@@ -2767,6 +2767,177 @@ class DataChannelIntegrationTest {
 		}
 	}
 
+	@Test
+	void refreshedOfferDoesNotReopenRejectedOrCancelledAdmission() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+
+		List<BiConsumer<Id, SignalMessage>> bobSinks = new CopyOnWriteArrayList<>();
+		List<SignalMessage> bobSent = new CopyOnWriteArrayList<>();
+		SignalingChannel manualSig = new SignalingChannel() {
+			@Override
+			public CompletableFuture<Void> send(Id remotePeerId, SignalMessage message) {
+				bobSent.add(message);
+				return CompletableFuture.completedFuture(null);
+			}
+
+			@Override
+			public AutoCloseable onMessage(BiConsumer<Id, SignalMessage> listener) {
+				bobSinks.add(listener);
+				return () -> bobSinks.remove(listener);
+			}
+		};
+
+		String sidRejected = StringUtils.random(16);
+		String sidCancelled = StringUtils.random(16);
+		String sidFresh = StringUtils.random(16);
+		byte[] fp = new byte[SignalMessage.FINGERPRINT_BYTES];
+		Arrays.fill(fp, (byte) 0x6A);
+
+		AtomicInteger rejectedCalls = new AtomicInteger();
+		AtomicInteger cancelledCalls = new AtomicInteger();
+		AtomicInteger freshCalls = new AtomicInteger();
+		CountDownLatch cancelledHookFired = new CountDownLatch(1);
+		CountDownLatch freshSeen = new CountDownLatch(1);
+
+		try (DataChannelManager bobMgr = DataChannelManager.builder(vertx, manualSig)
+				.userId(bob.getId())
+				.deviceIdentity(bob)
+				.config(loopbackConfig())
+				.incomingOfferHandler(offer -> {
+					if (sidRejected.equals(offer.getSessionId())) {
+						rejectedCalls.incrementAndGet();
+						offer.reject(2);
+					} else if (sidCancelled.equals(offer.getSessionId())) {
+						cancelledCalls.incrementAndGet();
+						offer.onCancelled(cancelledHookFired::countDown);
+					} else if (sidFresh.equals(offer.getSessionId())) {
+						freshCalls.incrementAndGet();
+						offer.reject(3);
+						freshSeen.countDown();
+					}
+				})
+				.build()) {
+			BiConsumer<Id, SignalMessage> sink = bobSinks.get(0);
+			long nowSec = System.currentTimeMillis() / 1000L;
+			SignalCandidate cand = new SignalCandidate(1, CandidateType.HOST,
+					io.bosonnetwork.ice.TransportType.UDP, 2130706431L,
+					new InetSocketAddress(InetAddress.getByName("192.0.2.45"), 45678));
+
+			// 1. Initial OFFER rejected -> refreshed cumulative OFFER snapshot must NOT re-invoke handler.
+			SignalMessage offer1Initial = SignalMessage.builder(SignalType.OFFER, sidRejected)
+					.iceCredentials("ufragR1", "passwordR111111111111111")
+					.certFingerprint(fp)
+					.tieBreaker(10L)
+					.createdAt(nowSec)
+					.build();
+			SignalMessage offer1Refreshed = offer1Initial.toBuilder()
+					.addCandidate(cand)
+					.endOfCandidates(true)
+					.build();
+
+			sink.accept(alice.getId(), offer1Initial);
+			awaitManagerContext(bobMgr);
+			assertEquals(1, rejectedCalls.get());
+
+			sink.accept(alice.getId(), offer1Refreshed);
+			awaitManagerContext(bobMgr);
+			assertEquals(1, rejectedCalls.get(),
+					"Refreshed cumulative OFFER snapshot must not reopen rejected admission");
+
+			// 2. Pending OFFER cancelled by remote CLOSE -> delayed refreshed OFFER must NOT reopen admission.
+			SignalMessage offer2Initial = SignalMessage.builder(SignalType.OFFER, sidCancelled)
+					.iceCredentials("ufragC2", "passwordC222222222222222")
+					.certFingerprint(fp)
+					.tieBreaker(20L)
+					.createdAt(nowSec)
+					.build();
+			SignalMessage offer2Refreshed = offer2Initial.toBuilder()
+					.addCandidate(cand)
+					.endOfCandidates(true)
+					.build();
+
+			sink.accept(alice.getId(), offer2Initial);
+			awaitManagerContext(bobMgr);
+			assertEquals(1, cancelledCalls.get());
+
+			sink.accept(alice.getId(), SignalMessage.builder(SignalType.CLOSE, sidCancelled).reasonCode(0).build());
+			assertTrue(cancelledHookFired.await(5, TimeUnit.SECONDS));
+
+			sink.accept(alice.getId(), offer2Refreshed);
+			awaitManagerContext(bobMgr);
+			assertEquals(1, cancelledCalls.get(),
+					"Refreshed OFFER snapshot must not reopen a cancelled admission");
+
+			// 3. A distinct new session from the same peer still admits normally.
+			SignalMessage offer3 = SignalMessage.builder(SignalType.OFFER, sidFresh)
+					.iceCredentials("ufragF3", "passwordF333333333333333")
+					.certFingerprint(fp)
+					.tieBreaker(30L)
+					.createdAt(nowSec)
+					.build();
+			sink.accept(alice.getId(), offer3);
+			assertTrue(freshSeen.await(5, TimeUnit.SECONDS));
+			assertEquals(1, freshCalls.get());
+
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void cancellingOpenChannelAbortsPendingOfferAndFreesPeerSlot() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		InMemorySignalingBus bus = newBus();
+
+		AtomicReference<IncomingOffer> firstOfferRef = new AtomicReference<>();
+		CountDownLatch firstOfferReceived = new CountDownLatch(1);
+		CountDownLatch firstOfferCancelled = new CountDownLatch(1);
+		AtomicInteger offerCount = new AtomicInteger();
+
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
+				.userId(alice.getId())
+				.deviceIdentity(alice)
+				.config(loopbackConfig())
+				.build();
+			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
+					.userId(bob.getId())
+					.deviceIdentity(bob)
+					.config(loopbackConfig())
+					.incomingOfferHandler(offer -> {
+						if (offerCount.incrementAndGet() == 1) {
+							firstOfferRef.set(offer);
+							offer.onCancelled(firstOfferCancelled::countDown);
+							firstOfferReceived.countDown();
+						} else {
+							offer.accept(new DataChannelListener() {});
+						}
+					})
+					.build()) {
+			CompletableFuture<DataChannel> cancelledOpen = aliceMgr.openChannel(
+					bob.getId(), new DataChannelListener() {});
+			assertTrue(firstOfferReceived.await(5, TimeUnit.SECONDS));
+
+			assertTrue(cancelledOpen.cancel(true));
+			assertTrue(firstOfferCancelled.await(5, TimeUnit.SECONDS),
+					"Cancelling openChannel() must signal CLOSE and cancel remote IncomingOffer");
+
+			IncomingOffer firstOffer = firstOfferRef.get();
+			assertNotNull(firstOffer);
+			assertTrue(firstOffer.isCancelled());
+			assertThrows(CompletionException.class, () -> firstOffer.accept(new DataChannelListener() {}).join());
+			assertTrue(bobMgr.getActiveChannels().isEmpty());
+
+			// Subsequent openChannel() to the same peer must proceed without stalling.
+			DataChannel ch2 = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {})
+					.get(15, TimeUnit.SECONDS);
+			assertEquals(ChannelState.CONNECTED, ch2.getState());
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
 	// ---- Test helpers ---------------------------------------------------------------------------
 
 	private static void awaitManagerContext(DataChannelManager manager) throws InterruptedException {

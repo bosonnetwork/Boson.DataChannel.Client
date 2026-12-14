@@ -33,6 +33,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.net.BindException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
@@ -542,6 +543,245 @@ class TunnelIntegrationTest {
 		}
 	}
 
+	@Test
+	void fixedPortListenersDoNotShareTrafficAcrossTunnels() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		InMemorySignalingBus bus = newBus();
+
+		// Reserve two known-free fixed ports.
+		NetServer probe1 = vertx.createNetServer().connectHandler(NetSocket::close);
+		int fixedForwardPort = await(probe1.listen(0, TunnelEndpoint.LOCALHOST), 5, TimeUnit.SECONDS).actualPort();
+		await(probe1.close(), 5, TimeUnit.SECONDS);
+
+		NetServer probe2 = vertx.createNetServer().connectHandler(NetSocket::close);
+		int fixedReversePort = await(probe2.listen(0, TunnelEndpoint.LOCALHOST), 5, TimeUnit.SECONDS).actualPort();
+		await(probe2.close(), 5, TimeUnit.SECONDS);
+
+		NetServer backendEcho = vertx.createNetServer();
+		backendEcho.connectHandler(sock -> sock.pipeTo(sock));
+		int backendPort = await(backendEcho.listen(0, TunnelEndpoint.LOCALHOST), 5, TimeUnit.SECONDS).actualPort();
+		TunnelEndpoint backendEndpoint = TunnelEndpoint.localhost(backendPort);
+
+		TunnelEndpoint fixedForwardEndpoint = TunnelEndpoint.localhost(fixedForwardPort);
+		TunnelEndpoint fixedReverseEndpoint = TunnelEndpoint.localhost(fixedReversePort);
+
+		TunnelPolicy bobPolicy = TunnelPolicy.builder()
+				.allowForward(alice.getId(), backendEndpoint)
+				.allowReverse(alice.getId(), fixedReverseEndpoint)
+				.build();
+
+		NetClient client = vertx.createNetClient();
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
+				.userId(alice.getId())
+				.deviceIdentity(alice)
+				.config(loopbackConfig())
+				.build();
+			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
+					.userId(bob.getId())
+					.deviceIdentity(bob)
+					.config(loopbackConfig())
+					.incomingOfferHandler(Tunnel.incomingOfferHandler(vertx, bobPolicy))
+					.build()) {
+			// 1. Two forward tunnels on the same fixed host:port in one Vertx runtime:
+			//    second must fail with IO_ERROR (BindException) rather than sharing the listener.
+			Tunnel fwd1 = Tunnel.openForward(vertx, aliceMgr, bob.getId(), fixedForwardEndpoint, backendEndpoint)
+					.get(15, TimeUnit.SECONDS);
+			CompletionException fwdConflict = assertThrows(CompletionException.class, () -> Tunnel.openForward(
+					vertx, aliceMgr, bob.getId(), fixedForwardEndpoint, backendEndpoint).join());
+			assertInstanceOf(ChannelException.class, fwdConflict.getCause());
+			ChannelException fwdCe = (ChannelException) fwdConflict.getCause();
+			assertEquals(ChannelException.ErrorCode.IO_ERROR, fwdCe.getCode());
+			assertInstanceOf(BindException.class, fwdCe.getCause());
+
+			// First tunnel remains exclusively functional and releases the port cleanly on close.
+			verifyTcpEcho(client, fixedForwardEndpoint, "exclusive-forward".getBytes(StandardCharsets.UTF_8))
+					.get(10, TimeUnit.SECONDS);
+			fwd1.closeAsync().get(5, TimeUnit.SECONDS);
+
+			Tunnel fwdRebound = Tunnel.openForward(vertx, aliceMgr, bob.getId(), fixedForwardEndpoint, backendEndpoint)
+					.get(15, TimeUnit.SECONDS);
+			verifyTcpEcho(client, fixedForwardEndpoint, "rebound-forward".getBytes(StandardCharsets.UTF_8))
+					.get(10, TimeUnit.SECONDS);
+			fwdRebound.closeAsync().get(5, TimeUnit.SECONDS);
+
+			// 2. Two reverse tunnels requesting the same fixed host:port on Bob in one Vertx runtime:
+			//    second must reject with REASON_BIND_FAILED instead of sharing Bob's fixed NetServer.
+			Tunnel rev1 = Tunnel.openReverse(vertx, aliceMgr, bob.getId(), backendEndpoint, fixedReverseEndpoint)
+					.get(15, TimeUnit.SECONDS);
+			assertEquals(fixedReverseEndpoint, rev1.getRemoteEndpoint());
+
+			CompletionException revConflict = assertThrows(CompletionException.class, () -> Tunnel.openReverse(
+					vertx, aliceMgr, bob.getId(), backendEndpoint, fixedReverseEndpoint).join());
+			assertInstanceOf(ChannelException.class, revConflict.getCause());
+			ChannelException revCe = (ChannelException) revConflict.getCause();
+			assertEquals(ChannelException.ErrorCode.REJECTED, revCe.getCode());
+			assertEquals(Tunnel.REASON_BIND_FAILED, revCe.getApplicationErrorCode());
+
+			verifyTcpEcho(client, fixedReverseEndpoint, "exclusive-reverse".getBytes(StandardCharsets.UTF_8))
+					.get(10, TimeUnit.SECONDS);
+			rev1.closeAsync().get(5, TimeUnit.SECONDS);
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		} finally {
+			await(client.close(), 5, TimeUnit.SECONDS);
+			await(backendEcho.close(), 5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void cancellingTunnelOpenCleansUpListenerAndCancelsRemoteOffer() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		InMemorySignalingBus bus = newBus();
+
+		NetServer probe = vertx.createNetServer().connectHandler(NetSocket::close);
+		int fixedPort = await(probe.listen(0, TunnelEndpoint.LOCALHOST), 5, TimeUnit.SECONDS).actualPort();
+		await(probe.close(), 5, TimeUnit.SECONDS);
+		TunnelEndpoint fixedBind = TunnelEndpoint.localhost(fixedPort);
+		TunnelEndpoint targetEndpoint = TunnelEndpoint.localhost(8080);
+
+		AtomicReference<CompletableFuture<TunnelDecision>> pendingDecisionRef = new AtomicReference<>();
+		AtomicReference<CountDownLatch> receivedLatchRef = new AtomicReference<>(new CountDownLatch(1));
+		AtomicReference<CountDownLatch> cancelledLatchRef = new AtomicReference<>(new CountDownLatch(1));
+		AtomicInteger bobAcceptedCount = new AtomicInteger();
+
+		TunnelAuthorizer holdingAuthorizer = request -> {
+			CompletableFuture<TunnelDecision> decision = new CompletableFuture<>();
+			pendingDecisionRef.set(decision);
+			request.onCancelled(() -> cancelledLatchRef.get().countDown());
+			receivedLatchRef.get().countDown();
+			return decision;
+		};
+
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
+				.userId(alice.getId())
+				.deviceIdentity(alice)
+				.config(loopbackConfig())
+				.build();
+			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
+					.userId(bob.getId())
+					.deviceIdentity(bob)
+					.config(loopbackConfig())
+					.incomingOfferHandler(Tunnel.incomingOfferHandler(
+							vertx, holdingAuthorizer, t -> bobAcceptedCount.incrementAndGet()))
+					.build()) {
+			// 1. Cancel openForward() during approval -> Bob's offer is cancelled, late approval
+			//    does not create a live tunnel, and Alice's fixed local port is released.
+			CompletableFuture<Tunnel> fwdFut = Tunnel.openForward(
+					vertx, aliceMgr, bob.getId(), fixedBind, targetEndpoint);
+			assertTrue(receivedLatchRef.get().await(5, TimeUnit.SECONDS));
+
+			assertTrue(fwdFut.cancel(true));
+			assertTrue(cancelledLatchRef.get().await(5, TimeUnit.SECONDS),
+					"Cancelling openForward() must cancel the remote tunnel request");
+
+			// Approve after cancellation; neither side may retain an active channel or tunnel.
+			pendingDecisionRef.get().complete(TunnelDecision.approve(targetEndpoint));
+			Thread.sleep(150);
+			assertEquals(0, bobAcceptedCount.get(), "Late approval after openForward() cancel must not open a tunnel");
+			awaitNoActiveChannels(bobMgr);
+			awaitNoActiveChannels(aliceMgr);
+
+			// Verify Alice's fixed local listener was closed by binding that exact fixed port cleanly.
+			NetServer verifyClosed = vertx.createNetServer().connectHandler(NetSocket::close);
+			try {
+				long deadline = System.currentTimeMillis() + 5000L;
+				NetServer bound = null;
+				while (System.currentTimeMillis() < deadline) {
+					try {
+						bound = await(verifyClosed.listen(fixedPort, TunnelEndpoint.LOCALHOST), 2, TimeUnit.SECONDS);
+						break;
+					} catch (Exception retry) {
+						Thread.sleep(30);
+						verifyClosed = vertx.createNetServer().connectHandler(NetSocket::close);
+					}
+				}
+				assertNotNull(bound, "Cancelled openForward() must close its local TCP listener");
+			} finally {
+				await(verifyClosed.close(), 5, TimeUnit.SECONDS);
+			}
+
+			// 2. Cancel openReverse() during approval -> Bob's offer is cancelled and late approval is ignored.
+			receivedLatchRef.set(new CountDownLatch(1));
+			cancelledLatchRef.set(new CountDownLatch(1));
+			CompletableFuture<Tunnel> revFut = Tunnel.openReverse(
+					vertx, aliceMgr, bob.getId(), targetEndpoint, TunnelEndpoint.ephemeralLocalhost());
+			assertTrue(receivedLatchRef.get().await(5, TimeUnit.SECONDS));
+
+			assertTrue(revFut.cancel(true));
+			assertTrue(cancelledLatchRef.get().await(5, TimeUnit.SECONDS),
+					"Cancelling openReverse() must cancel the remote tunnel request");
+
+			pendingDecisionRef.get().complete(TunnelDecision.approve(TunnelEndpoint.ephemeralLocalhost()));
+			Thread.sleep(150);
+			assertEquals(0, bobAcceptedCount.get(), "Late approval after openReverse() cancel must not open a tunnel");
+			awaitNoActiveChannels(bobMgr);
+			awaitNoActiveChannels(aliceMgr);
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void reverseOpenFailsAndClosesChannelWhenAnswerOmitsBoundEndpoint() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		InMemorySignalingBus bus = newBus();
+
+		byte[] emptyAnswerAppData = TunnelAppData.encodeAnswer(null);
+		AtomicInteger attempt = new AtomicInteger();
+		AtomicReference<CompletableFuture<Void>> bobClosedRef = new AtomicReference<>();
+
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
+				.userId(alice.getId())
+				.deviceIdentity(alice)
+				.config(loopbackConfig())
+				.build();
+			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
+					.userId(bob.getId())
+					.deviceIdentity(bob)
+					.config(loopbackConfig())
+					.incomingOfferHandler(offer -> {
+						DataChannelConfig cfg = offer.getDefaultConfig().toBuilder().alpn(offer.getAlpn()).build();
+						byte[] answerData = attempt.incrementAndGet() == 1 ? null : emptyAnswerAppData;
+						CompletableFuture<Void> closedFut = new CompletableFuture<>();
+						bobClosedRef.set(closedFut);
+						offer.accept(cfg, new DataChannelListener() {
+							@Override
+							public void onClosed(DataChannel channel, Throwable cause) {
+								closedFut.complete(null);
+							}
+						}, answerData);
+					})
+					.build()) {
+			// 1. ANSWER with null appData must fail with SIGNALING_ERROR and close the channel.
+			CompletionException ex1 = assertThrows(CompletionException.class, () -> Tunnel.openReverse(
+					vertx, aliceMgr, bob.getId(), TunnelEndpoint.localhost(8080),
+					TunnelEndpoint.ephemeralLocalhost()).join());
+			assertInstanceOf(ChannelException.class, ex1.getCause());
+			assertEquals(ChannelException.ErrorCode.SIGNALING_ERROR, ((ChannelException) ex1.getCause()).getCode());
+			bobClosedRef.get().get(10, TimeUnit.SECONDS);
+			awaitNoActiveChannels(aliceMgr);
+			awaitNoActiveChannels(bobMgr);
+
+			// 2. ANSWER with CBOR TunnelAppData omitting boundHost/boundPort must also fail and close.
+			CompletionException ex2 = assertThrows(CompletionException.class, () -> Tunnel.openReverse(
+					vertx, aliceMgr, bob.getId(), TunnelEndpoint.localhost(8080),
+					TunnelEndpoint.ephemeralLocalhost()).join());
+			assertInstanceOf(ChannelException.class, ex2.getCause());
+			assertEquals(ChannelException.ErrorCode.SIGNALING_ERROR, ((ChannelException) ex2.getCause()).getCode());
+			bobClosedRef.get().get(10, TimeUnit.SECONDS);
+			awaitNoActiveChannels(aliceMgr);
+			awaitNoActiveChannels(bobMgr);
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
 	private static CompletableFuture<Void> verifyTcpEcho(NetClient client, TunnelEndpoint endpoint, byte[] payload) {
 		byte[] expectedHash = sha256(payload);
 		CompletableFuture<Void> done = new CompletableFuture<>();
@@ -597,6 +837,15 @@ class TunnelIntegrationTest {
 		}
 		assertEquals(0, tunnel.getActiveConnectionCount(),
 				"Expected all forwarded connections to be cleaned up");
+	}
+
+	private static void awaitNoActiveChannels(DataChannelManager manager) throws InterruptedException {
+		long deadline = System.currentTimeMillis() + 5000L;
+		while (!manager.getActiveChannels().isEmpty() && System.currentTimeMillis() < deadline) {
+			Thread.sleep(20);
+		}
+		assertTrue(manager.getActiveChannels().isEmpty(),
+				"Expected all channels to close and unregister cleanly");
 	}
 
 	private static byte[] sha256(byte[] data) {

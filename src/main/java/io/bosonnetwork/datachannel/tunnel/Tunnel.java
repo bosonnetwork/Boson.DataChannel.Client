@@ -22,24 +22,30 @@
 
 package io.bosonnetwork.datachannel.tunnel;
 
+import java.net.BindException;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
+import io.vertx.core.internal.VertxInternal;
+import io.vertx.core.internal.net.NetServerInternal;
 import io.vertx.core.net.NetClient;
 import io.vertx.core.net.NetClientOptions;
 import io.vertx.core.net.NetServer;
 import io.vertx.core.net.NetSocket;
+import io.vertx.core.net.impl.ServerID;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -201,37 +207,70 @@ public final class Tunnel implements AutoCloseable {
 		DataChannelConfig effectiveConfig = channelConfig.toBuilder().alpn(ALPN).build();
 		Tunnel tunnel = new Tunnel(vertx, TunnelMode.FORWARD, true, remotePeerId, localBind, remoteTarget);
 		Promise<Tunnel> readyPromise = tunnel.context.promise();
+		AtomicReference<@Nullable CompletableFuture<DataChannel>> channelFutureRef = new AtomicReference<>();
+		CompletableFuture<Tunnel> result = ContextualFuture.ofCaller(readyPromise);
+		result.whenComplete((ignored, err) -> {
+			if (err != null) {
+				CompletableFuture<DataChannel> chFut = channelFutureRef.get();
+				if (chFut != null) {
+					chFut.cancel(false);
+				}
+				tunnel.context.run(() -> {
+					CompletableFuture<DataChannel> pendingChFut = channelFutureRef.get();
+					if (pendingChFut != null) {
+						pendingChFut.cancel(false);
+					}
+					tunnel.closeInternal(true);
+				});
+			}
+		});
 
 		tunnel.context.run(() -> tunnel.bindLocalListener(localBind).onComplete(bindAr -> {
 			if (bindAr.failed()) {
 				Throwable cause = bindAr.cause();
 				tunnel.closeInternal(false);
-				readyPromise.tryFail(new ChannelException(ChannelException.ErrorCode.IO_ERROR,
-						"Failed to bind local tunnel listener on " + localBind + ": " + cause.getMessage(), cause));
+				readyPromise.tryFail(cause instanceof ChannelException
+						? cause
+						: new ChannelException(ChannelException.ErrorCode.IO_ERROR,
+								"Failed to bind local tunnel listener on " + localBind + ": " + cause.getMessage(), cause));
 				return;
 			}
-			tunnel.context.toFuture(manager.openChannel(
-					remotePeerId, effectiveConfig, offerAppData, tunnel.createChannelListener()))
-					.onComplete(chAr -> {
-						if (chAr.failed()) {
-							tunnel.closeInternal(false);
-							readyPromise.tryFail(unwrapCause(chAr.cause()));
-							return;
-						}
-						DataChannel ch = chAr.result();
-						if (tunnel.closed || ch.isClosed()) {
-							ch.close(0L, "tunnel closed");
-							tunnel.closeInternal(false);
-							readyPromise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED,
-									"Tunnel closed before becoming ready"));
-							return;
-						}
-						tunnel.attachConnectedChannel(ch);
-						readyPromise.tryComplete(tunnel);
-					});
+			if (tunnel.closed || result.isCompletedExceptionally()) {
+				tunnel.closeInternal(false);
+				readyPromise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED,
+						"Tunnel closed before becoming ready"));
+				return;
+			}
+			CompletableFuture<DataChannel> openFuture = manager.openChannel(
+					remotePeerId, effectiveConfig, offerAppData, tunnel.createChannelListener());
+			channelFutureRef.set(openFuture);
+			if (tunnel.closed || result.isCompletedExceptionally()) {
+				openFuture.cancel(false);
+				tunnel.closeInternal(false);
+				readyPromise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED,
+						"Tunnel closed before becoming ready"));
+				return;
+			}
+			tunnel.context.toFuture(openFuture).onComplete(chAr -> {
+				if (chAr.failed()) {
+					tunnel.closeInternal(false);
+					readyPromise.tryFail(unwrapCause(chAr.cause()));
+					return;
+				}
+				DataChannel ch = chAr.result();
+				if (tunnel.closed || ch.isClosed() || result.isCompletedExceptionally()) {
+					ch.close(0L, "tunnel closed");
+					tunnel.closeInternal(false);
+					readyPromise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED,
+							"Tunnel closed before becoming ready"));
+					return;
+				}
+				tunnel.attachConnectedChannel(ch);
+				readyPromise.tryComplete(tunnel);
+			});
 		}));
 
-		return ContextualFuture.ofCaller(readyPromise);
+		return result;
 	}
 
 	/**
@@ -290,42 +329,86 @@ public final class Tunnel implements AutoCloseable {
 		DataChannelConfig effectiveConfig = channelConfig.toBuilder().alpn(ALPN).build();
 		Tunnel tunnel = new Tunnel(vertx, TunnelMode.REVERSE, false, remotePeerId, localTarget, remoteBind);
 		Promise<Tunnel> readyPromise = tunnel.context.promise();
+		AtomicReference<@Nullable CompletableFuture<DataChannel>> channelFutureRef = new AtomicReference<>();
+		CompletableFuture<Tunnel> result = ContextualFuture.ofCaller(readyPromise);
+		result.whenComplete((ignored, err) -> {
+			if (err != null) {
+				CompletableFuture<DataChannel> chFut = channelFutureRef.get();
+				if (chFut != null) {
+					chFut.cancel(false);
+				}
+				tunnel.context.run(() -> {
+					CompletableFuture<DataChannel> pendingChFut = channelFutureRef.get();
+					if (pendingChFut != null) {
+						pendingChFut.cancel(false);
+					}
+					tunnel.closeInternal(true);
+				});
+			}
+		});
 
-		tunnel.context.run(() -> tunnel.context.toFuture(manager.openChannel(
-				remotePeerId, effectiveConfig, offerAppData, tunnel.createChannelListener()))
-				.onComplete(chAr -> {
-					if (chAr.failed()) {
-						tunnel.closeInternal(false);
-						readyPromise.tryFail(unwrapCause(chAr.cause()));
-						return;
-					}
-					DataChannel ch = chAr.result();
-					if (tunnel.closed || ch.isClosed()) {
-						ch.close(0L, "tunnel closed");
-						tunnel.closeInternal(false);
-						readyPromise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED,
-								"Tunnel closed before becoming ready"));
-						return;
-					}
-					byte[] answerBytes = ch.getRemoteAppData();
-					if (answerBytes != null) {
-						try {
-							TunnelAppData.Answer answer = TunnelAppData.decodeAnswer(answerBytes);
-							if (answer.boundEndpoint != null) {
-								tunnel.remoteEndpoint = answer.boundEndpoint;
-							}
-						} catch (ChannelException e) {
-							ch.close(0L, "invalid tunnel answer appData");
-							tunnel.closeInternal(false);
-							readyPromise.tryFail(e);
-							return;
-						}
-					}
-					tunnel.attachConnectedChannel(ch);
-					readyPromise.tryComplete(tunnel);
-				}));
+		tunnel.context.run(() -> {
+			if (tunnel.closed || result.isCompletedExceptionally()) {
+				tunnel.closeInternal(false);
+				readyPromise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED,
+						"Tunnel closed before becoming ready"));
+				return;
+			}
+			CompletableFuture<DataChannel> openFuture = manager.openChannel(
+					remotePeerId, effectiveConfig, offerAppData, tunnel.createChannelListener());
+			channelFutureRef.set(openFuture);
+			if (tunnel.closed || result.isCompletedExceptionally()) {
+				openFuture.cancel(false);
+				tunnel.closeInternal(false);
+				readyPromise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED,
+						"Tunnel closed before becoming ready"));
+				return;
+			}
+			tunnel.context.toFuture(openFuture).onComplete(chAr -> {
+				if (chAr.failed()) {
+					tunnel.closeInternal(false);
+					readyPromise.tryFail(unwrapCause(chAr.cause()));
+					return;
+				}
+				DataChannel ch = chAr.result();
+				if (tunnel.closed || ch.isClosed() || result.isCompletedExceptionally()) {
+					ch.close(0L, "tunnel closed");
+					tunnel.closeInternal(false);
+					readyPromise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED,
+							"Tunnel closed before becoming ready"));
+					return;
+				}
+				byte[] answerBytes = ch.getRemoteAppData();
+				if (answerBytes == null) {
+					ch.close(0L, "missing tunnel answer appData");
+					tunnel.closeInternal(false);
+					readyPromise.tryFail(new ChannelException(ChannelException.ErrorCode.SIGNALING_ERROR,
+							"Reverse tunnel ANSWER missing bound endpoint appData"));
+					return;
+				}
+				TunnelAppData.Answer answer;
+				try {
+					answer = TunnelAppData.decodeAnswer(answerBytes);
+				} catch (ChannelException e) {
+					ch.close(0L, "invalid tunnel answer appData");
+					tunnel.closeInternal(false);
+					readyPromise.tryFail(e);
+					return;
+				}
+				if (answer.boundEndpoint == null) {
+					ch.close(0L, "missing reverse tunnel bound endpoint");
+					tunnel.closeInternal(false);
+					readyPromise.tryFail(new ChannelException(ChannelException.ErrorCode.SIGNALING_ERROR,
+							"Reverse tunnel ANSWER missing confirmed bound endpoint"));
+					return;
+				}
+				tunnel.remoteEndpoint = answer.boundEndpoint;
+				tunnel.attachConnectedChannel(ch);
+				readyPromise.tryComplete(tunnel);
+			});
+		});
 
-		return ContextualFuture.ofCaller(readyPromise);
+		return result;
 	}
 
 	// ---- Inbound acceptor handler factory -------------------------------------------------------
@@ -616,14 +699,45 @@ public final class Tunnel implements AutoCloseable {
 	// ---- Internal data plane & teardown (owned exclusively by context) --------------------------
 
 	private Future<Void> bindLocalListener(TunnelEndpoint bindEndpoint) {
+		if (closed) {
+			return context.failedFuture(new ChannelException(ChannelException.ErrorCode.CLOSED,
+					"Tunnel closed before binding listener"));
+		}
+		int port = bindEndpoint.getPort();
+		String host = bindEndpoint.getHost();
 		NetServer server = vertx.createNetServer();
-		this.netServer = server;
 		server.connectHandler(this::onIncomingTcpSocket);
-		return context.onContext(server.listen(bindEndpoint.getPort(), bindEndpoint.getHost()))
-				.map(bound -> {
-					this.localEndpoint = TunnelEndpoint.of(bindEndpoint.getHost(), bound.actualPort());
-					return null;
-				});
+
+		Future<NetServer> listenFuture;
+		if (port > 0 && vertx instanceof VertxInternal vertxInternal) {
+			// Vert.x shares fixed-port TCP NetServers registered under the same ServerID across
+			// handlers on one runtime. Enforce exclusive ownership so tunnels never share traffic
+			// with another tunnel or an unrelated Vert.x server on the same host and port.
+			Map<ServerID, NetServerInternal> shared = vertxInternal.sharedTcpServers();
+			ServerID serverId = new ServerID(port, host);
+			synchronized (shared) {
+				if (shared.containsKey(serverId)) {
+					return context.failedFuture(new BindException(
+							"Address already in use on Vert.x runtime: " + bindEndpoint));
+				}
+				this.netServer = server;
+				listenFuture = server.listen(port, host);
+			}
+		} else {
+			this.netServer = server;
+			listenFuture = server.listen(port, host);
+		}
+
+		return context.onContext(listenFuture).compose(bound -> {
+			if (closed) {
+				this.netServer = null;
+				return context.onContext(bound.close()).transform(ar -> context.failedFuture(
+						new ChannelException(ChannelException.ErrorCode.CLOSED,
+								"Tunnel closed during listener bind")));
+			}
+			this.localEndpoint = TunnelEndpoint.of(host, bound.actualPort());
+			return context.succeededFuture();
+		});
 	}
 
 	private DataChannelListener createChannelListener() {
