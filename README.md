@@ -11,11 +11,16 @@ the negotiated transport path.
 
 - **QUIC-over-ICE transport:** Combines RFC 8445 / RFC 8838 ICE NAT traversal (`BosonIce`, backed
   by Rust `rice-proto`) with RFC 9000 QUIC + RFC 9221 DATAGRAMs (`BosonQuiche`, backed by
-  Cloudflare `quiche` and BoringSSL) on a single Vert.x event-loop context.
+  Cloudflare `quiche` and BoringSSL) on a single Vert.x event-loop context, with configurable
+  QUIC congestion control (`CongestionControl`: `CUBIC`, `RENO`, `BBR2`).
 - **Mutual TLS 1.3 authentication:** Each channel generates an ephemeral in-memory self-signed
   ECDSA P-256 certificate and enforces the peer's 32-byte SHA-256 leaf fingerprint exchanged over
   signaling (`VERIFY_FINGERPRINT`), with optional Boson Ed25519 identity binding verification
   (`requireIdentityBinding(true)`).
+- **Per-channel ALPN, signaling `appData`, and async offer admission:** Supports multiple channels
+  between peers with per-channel `DataChannelConfig`/ALPN and compact opaque signaling `appData`
+  (up to 256 bytes on `OFFER`/`ANSWER`). `IncomingOffer` lets the answering side inspect peer ID,
+  ALPN, and `appData` and approve or reject asynchronously before starting ICE, TURN, or QUIC.
 - **Streams with real backpressure and unreliable datagrams:**
   - `DataStream` implements Vert.x `ReadStream<Buffer>` and `WriteStream<Buffer>` for bidirectional
     and unidirectional QUIC streams (`handler`/`pause`/`resume`/`fetch`/`endHandler`,
@@ -23,6 +28,9 @@ the negotiated transport path.
     end-to-end QUIC stream and connection flow control.
   - `DataChannel.sendDatagram(byte[])` and `DataChannelListener.onDatagram(...)` carry unreliable
     low-latency datagrams bounded by `getMaxDatagramSize()`.
+- **Built-in P2P TCP port-forwarding tunnel:** `io.bosonnetwork.datachannel.tunnel.Tunnel`
+  provides forward (`-L`) and reverse (`-R`) TCP port forwarding over `DataChannel` with preset
+  `TunnelPolicy` allowlists or async interactive `TunnelAuthorizer` consent.
 - **Pluggable signaling SPI & compact CBOR wire format:** Decouples signaling behind
   `SignalingChannel` using a compact integer-keyed CBOR schema (`SignalCodec`, 13-byte IPv4 /
   25-byte IPv6 packed candidates) designed to fit well inside the 808-byte Boson DHT encrypted
@@ -35,25 +43,37 @@ the negotiated transport path.
   CWT tokens (`userId` + `deviceIdentity`), retries once on HTTP 401 clock skew via the response
   `Date` header, and pins self-signed TLS certificates to `turnServicePeerId` via
   `HybridTrustManager`.
-- **Deterministic glare resolution & clean teardown:** Simultaneous offers between two peers
-  converge transparently to a single connected `DataChannel`, and graceful close flushes QUIC
-  `CONNECTION_CLOSE` plus TURN `Lifetime = 0` DELETE before releasing sockets and native handles.
+- **Deterministic glare resolution & clean teardown:** Simultaneous default offers between two
+  peers converge transparently to a single `DataChannel`, while simultaneous offers carrying
+  distinct ALPNs or `appData` serialize cleanly through `incomingOfferHandler` so consent and
+  protocol listeners are never bypassed. Graceful close flushes QUIC `CONNECTION_CLOSE` plus TURN
+  `Lifetime = 0` DELETE before releasing sockets and native handles.
 
 ## Core Types
 
 | Type | Role |
 |---|---|
-| `DataChannelManager` | Coordinates outbound `openChannel(...)`, incoming offers, and simultaneous-open glare resolution |
-| `DataChannel` | Active QUIC-over-ICE peer session (`whenReady`, `whenClosed`, `openStream`, `openUnidirectionalStream`, `sendDatagram`, `close`) |
+| `DataChannelManager` | Coordinates outbound `openChannel(...)` (with optional per-channel config/ALPN/`appData`), `incomingOfferHandler`, and glare resolution |
+| `IncomingOffer` | Pending incoming offer supporting sync or async `accept(...)`, `reject(...)`, `onCancelled(...)`, per-offer config, and answer `appData` before ICE/TURN starts |
+| `DataChannel` | Active QUIC-over-ICE peer session (`whenReady`, `whenClosed`, `openStream`, `openUnidirectionalStream`, `sendDatagram`, `getLocalAppData`, `getRemoteAppData`, `close`) |
 | `DataStream` | Bidirectional or unidirectional QUIC stream implementing Vert.x `ReadStream<Buffer>` & `WriteStream<Buffer>` (plus `reset`) |
 | `DataChannelListener` | Event-loop callbacks (`onStateChanged`, `onStream`, `onDatagram`, `onClosed`) |
-| `DataChannelConfig` | Immutable channel settings (ALPN, timeouts, keepalive, flow-control windows, identity binding, ICE options) |
+| `DataChannelConfig`, `CongestionControl` | Immutable channel settings (`toBuilder()`, ALPN, congestion control, connect/idle/admission timeouts, keepalive, flow-control windows, identity binding, ICE options) |
 | `SignalingChannel` | Pluggable signaling SPI (`send`, `onMessage`) |
 | `DhtSignalingChannel` | Reference `SignalingChannel` backed by Boson DHT encrypted mutable values and subscriptions |
-| `SignalMessage`, `SignalCandidate`, `SignalCodec` | Compact integer-keyed CBOR signaling wire DTOs and codec |
+| `SignalMessage`, `SignalCandidate`, `SignalCodec` | Compact integer-keyed CBOR signaling wire DTOs (`toBuilder()`, optional `appData`) and codec |
 | `IceServer`, `IceServerProvider`, `BosonIceServerProvider` | STUN/TURN server descriptors and Boson TURN REST ICE server provider |
 | `ChannelCertificate` | Ephemeral ECDSA P-256 certificate, SHA-256 fingerprint, and Ed25519 identity binding verification |
-| `ChannelState`, `ChannelException` | Lifecycle state enum and structured error codes |
+| `ChannelState`, `ChannelException` | Lifecycle state enum and structured error codes (including `REJECTED` with peer reason code) |
+
+### Tunnel Types (`io.bosonnetwork.datachannel.tunnel`)
+
+| Type | Role |
+|---|---|
+| `Tunnel` | P2P TCP forward (`-L`) and reverse (`-R`) port-forwarding tunnel (`openForward`, `openReverse`, `incomingOfferHandler`, `closeAsync`) |
+| `TunnelMode`, `TunnelEndpoint` | Tunnel direction (`FORWARD`/`REVERSE`) and immutable `host:port` endpoint descriptor (port `0` for ephemeral binds) |
+| `TunnelAuthorizer`, `TunnelPolicy` | Async consent-before-connect authorization SPI and preset peer/endpoint allowlist policy |
+| `TunnelRequest`, `TunnelDecision` | Immutable incoming tunnel request view (`onCancelled`) and approve/reject decision DTO |
 
 ## Dependency
 
@@ -121,6 +141,7 @@ BosonIceServerProvider turn = BosonIceServerProvider.builder(vertx)
 ```java
 DataChannelConfig config = DataChannelConfig.builder()
         .requireIdentityBinding(true)
+        .congestionControl(CongestionControl.CUBIC) // CUBIC (default), RENO, or BBR2
         .build();
 
 DataChannelManager manager = DataChannelManager.builder(vertx, signaling)
@@ -128,7 +149,7 @@ DataChannelManager manager = DataChannelManager.builder(vertx, signaling)
         .deviceIdentity(deviceIdentity)
         .iceServerProvider(turn)
         .config(config)
-        .incomingHandler((fromPeerId, offer) -> new DataChannelListener() {
+        .incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {
             @Override
             public void onStream(DataChannel ch, DataStream stream) {
                 // Echo incoming stream back to the peer with full Vert.x backpressure
@@ -139,7 +160,7 @@ DataChannelManager manager = DataChannelManager.builder(vertx, signaling)
             public void onDatagram(DataChannel ch, byte[] datagram) {
                 ch.sendDatagram(datagram);
             }
-        })
+        }))
         .build();
 
 DataChannel channel = manager.openChannel(remotePeerId, new DataChannelListener() {
@@ -178,12 +199,153 @@ channel.sendDatagram("ping".getBytes(StandardCharsets.UTF_8)).join();
 channel.close(0L, "done").join();
 ```
 
+### 4. Per-channel ALPN, `appData`, and async offer admission
+
+Applications can multiplex multiple protocols over a single `DataChannelManager` using per-channel
+ALPNs and compact signaling `appData` (at most `SignalMessage.MAX_APP_DATA_BYTES = 256` bytes).
+No local sockets, ICE gathering, TURN allocations, or QUIC handshakes begin on the answering peer
+until `offer.accept(...)` is called:
+
+```java
+// Initiator: open a protocol-specific channel carrying pre-connect appData
+byte[] offerData = "sync-v1".getBytes(StandardCharsets.UTF_8);
+DataChannel channel = manager.openChannel(remotePeerId, "boson-sync/1", offerData, listener).join();
+byte[] answerData = channel.getRemoteAppData();
+
+// Acceptor: inspect ALPN/appData and decide synchronously or asynchronously
+DataChannelManager acceptor = DataChannelManager.builder(vertx, signaling)
+        .userId(userId)
+        .deviceIdentity(deviceIdentity)
+        .config(config.toBuilder().offerAdmissionTimeout(Duration.ofSeconds(60)).build())
+        .incomingOfferHandler(offer -> {
+            if (!"boson-sync/1".equals(offer.getAlpn())) {
+                offer.reject(1);
+                return;
+            }
+            offer.onCancelled(() -> {
+                // Dismiss any pending UI/CLI prompt if the initiator cancels or times out
+            });
+            askUserAsync(offer.getRemotePeerId(), offer.getAppData()).thenAccept(approved -> {
+                if (!approved) {
+                    offer.reject(2); // Initiator fails with ErrorCode.REJECTED, applicationErrorCode=2
+                    return;
+                }
+                DataChannelConfig perChannel = offer.getDefaultConfig().toBuilder()
+                        .alpn(offer.getAlpn())
+                        .build();
+                byte[] replyData = "ok".getBytes(StandardCharsets.UTF_8);
+                offer.accept(perChannel, listener, replyData);
+            });
+        })
+        .build();
+```
+
+### 5. P2P TCP Port Forwarding (`Tunnel`)
+
+`io.bosonnetwork.datachannel.tunnel.Tunnel` builds forward (`-L`) and reverse (`-R`) TCP port
+forwarding directly on top of `DataChannel` and `DataStream` (one `DataChannel` with ALPN
+`Tunnel.ALPN = "boson-tunnel/1"`, one bidirectional `DataStream` per forwarded TCP connection).
+
+#### Answering peer: preset allowlist (`TunnelPolicy`)
+
+```java
+TunnelPolicy policy = TunnelPolicy.builder()
+        .allowForward(alicePeerId, TunnelEndpoint.localhost(5432))
+        .allowReverse(alicePeerId, TunnelEndpoint.ephemeralLocalhost())
+        .build();
+
+DataChannelManager bobManager = DataChannelManager.builder(vertx, bobSignaling)
+        .userId(bobUserId)
+        .deviceIdentity(bobDevice)
+        .iceServerProvider(bobTurn)
+        .incomingOfferHandler(Tunnel.incomingOfferHandler(vertx, policy, tunnel -> {
+            // Invoked once the approved tunnel is connected
+        }))
+        .build();
+```
+
+To share a single `DataChannelManager` between `Tunnel` and other protocols, dispatch by ALPN:
+
+```java
+Consumer<IncomingOffer> tunnelHandler = Tunnel.incomingOfferHandler(vertx, policy, onTunnel);
+
+DataChannelManager manager = DataChannelManager.builder(vertx, signaling)
+        .userId(userId)
+        .deviceIdentity(deviceIdentity)
+        .incomingOfferHandler(offer -> {
+            if (Tunnel.ALPN.equals(offer.getAlpn())) {
+                tunnelHandler.accept(offer);
+            } else {
+                offer.accept(defaultChannelListener);
+            }
+        })
+        .build();
+```
+
+#### Answering peer: interactive async approval (`TunnelAuthorizer`)
+
+```java
+TunnelAuthorizer interactive = request -> {
+    CompletableFuture<TunnelDecision> decision = new CompletableFuture<>();
+    request.onCancelled(() -> dismissPrompt(request.getSessionId()));
+
+    promptUserAsync(request.getRemotePeerId(), request.getMode(), request.getRequestedEndpoint())
+            .thenAccept(approved -> {
+                if (!approved) {
+                    decision.complete(TunnelDecision.reject(Tunnel.REASON_REJECTED));
+                } else if (request.getMode() == TunnelMode.FORWARD) {
+                    decision.complete(TunnelDecision.approve(TunnelEndpoint.localhost(5432)));
+                } else {
+                    decision.complete(TunnelDecision.approve(TunnelEndpoint.ephemeralLocalhost()));
+                }
+            });
+    return decision;
+};
+```
+
+For interactive prompts, size both the initiator's `DataChannelConfig.Builder.connectTimeout(...)`
+and the acceptor's `offerAdmissionTimeout(...)` to cover user decision time plus ICE/QUIC setup.
+
+#### Initiating peer: forward (`-L`) and reverse (`-R`) tunnels
+
+```java
+// Forward (-L): listen on local 127.0.0.1:15432 and forward each TCP connection to Bob's 127.0.0.1:5432
+Tunnel forward = Tunnel.openForward(
+        vertx, aliceManager, bobPeerId,
+        TunnelEndpoint.localhost(15432),
+        TunnelEndpoint.localhost(5432)).join();
+
+// Reverse (-R): ask Bob to bind an ephemeral 127.0.0.1:0 listener and forward connections to Alice's 127.0.0.1:8080
+Tunnel reverse = Tunnel.openReverse(
+        vertx, aliceManager, bobPeerId,
+        TunnelEndpoint.localhost(8080),
+        TunnelEndpoint.ephemeralLocalhost()).join();
+TunnelEndpoint boundOnBob = reverse.getRemoteEndpoint(); // Concrete host and OS-assigned port
+
+// Graceful shutdown (closes TCP listeners/clients and the underlying DataChannel)
+forward.closeAsync().join();
+reverse.closeAsync().join();
+```
+
+> **TCP half-close note:** Because Vert.x `NetSocket.end()` performs a full socket close rather
+> than a TCP half-close, `Tunnel` intentionally uses full-close semantics when either side closes
+> a forwarded TCP connection.
+
 ## Protocol Notes
 
 - **Role assignment:** Offerer acts as ICE Controlling and QUIC Server (`Connection.accept`);
   Answerer acts as ICE Controlled and QUIC Client (`Connection.connect`).
 - **Virtual QUIC path:** `DataChannel` presents a stable virtual 4-tuple to `BosonQuiche` so ICE
   candidate-pair switching underneath does not disturb QUIC path state.
+- **Congestion control and pacing:** `DataChannelConfig.Builder.congestionControl(...)` supports
+  `CUBIC` (default), `RENO`, and `BBR2`. `DataChannel` currently sends QUIC packets without
+  software send-time pacing (`SendInfo.delayNanos` pacing is not yet wired), so `BBR2` currently
+  operates via congestion-window clamping rather than paced packet scheduling.
+- **Signaling `appData` and glare:** `SignalMessage` carries optional opaque `appData` (CBOR key
+  `12`, at most 256 bytes, `OFFER` and `ANSWER` only, omitted on the wire when absent). Simultaneous
+  offers with identical ALPN and no `appData` collapse into a single `DataChannel`; simultaneous
+  offers that differ in ALPN or carry `appData` are ordered deterministically and serialized
+  through `incomingOfferHandler` so user consent and per-protocol listeners are never bypassed.
 - **MTU and keepalive:** Outgoing QUIC UDP payloads default to 1200 bytes (`discoverPmtu(false)`)
   for safe headroom over TURN framing and cellular paths. Periodic QUIC ACK-eliciting keepalives
   (default 15 seconds) keep NAT pinholes and TURN bindings alive.
@@ -204,10 +366,12 @@ mvn -pl clients/data-channel -am test -Pstress -Dtest=DataChannelStressTest -Dsu
 
 Surefire runs with `-Xcheck:jni` enabled and covers:
 
-- Compact CBOR signaling round-trips, binary candidate packing, and DHT 808-byte budget trimming (`SignalCodecTest`)
+- Compact CBOR signaling round-trips, `appData` bounds/validation, `toBuilder()`, binary candidate packing, and DHT 808-byte budget trimming (`SignalCodecTest`, `DhtSignalingChannelTest`)
+- Configuration defaults, validation, `CongestionControl`, `offerAdmissionTimeout`, and `toBuilder()` round-trips (`DataChannelConfigTest`)
 - TURN REST credential fetching, self-issued CWT bearer auth, 401 clock-skew retry, `HybridTrustManager` pinning, URI parsing, and no-cache behavior (`BosonIceServerProviderTest`)
 - Ephemeral ECDSA P-256 certificate generation and Boson Ed25519 identity binding verification (`ChannelCertificateTest`)
-- End-to-end QUIC-over-ICE bidirectional/unidirectional streams, 2 MiB tight-window flow-control backpressure, `NetSocket <-> DataStream` full-duplex `pipeTo` tunneling, QUIC datagrams and `DATAGRAM_TOO_LARGE`, `VERIFY_FINGERPRINT` tamper rejection, Ed25519 identity binding pass/fail, simultaneous-open glare convergence, and live relay-only TURN-UDP data transfer + `Lifetime = 0` DELETE (`DataChannelIntegrationTest`)
+- End-to-end QUIC-over-ICE bidirectional/unidirectional streams, 2 MiB tight-window flow-control backpressure, `NetSocket <-> DataStream` full-duplex `pipeTo` tunneling, QUIC datagrams and `DATAGRAM_TOO_LARGE`, `VERIFY_FINGERPRINT` tamper rejection, Ed25519 identity binding pass/fail, `CUBIC`/`RENO`/`BBR2` congestion control, per-channel ALPN + `appData`, async `IncomingOffer` approval/rejection/cancellation/timeout, collapsible and non-collapsible glare resolution, and live relay-only TURN-UDP data transfer + `Lifetime = 0` DELETE (`DataChannelIntegrationTest`)
+- P2P TCP tunnel CBOR `appData` validation, `TunnelPolicy` peer/endpoint matching, forward (`-L`) and reverse (`-R` with ephemeral port) multi-connection transfers, interactive async approval/rejection/cancellation, dial/bind failure isolation, and shared-manager ALPN multiplexing (`TunnelUnitTest`, `TunnelIntegrationTest`)
 - Opt-in (`-Pstress`) high-volume concurrent stream and credit-reuse stress testing (`DataChannelStressTest`)
 
 ## License
