@@ -35,6 +35,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
@@ -65,7 +66,7 @@ public final class DataChannelManager implements AutoCloseable {
 	private final IceServerProvider iceServerProvider;
 	private final boolean ownedIceServerProvider;
 	private final DataChannelConfig config;
-	private final @Nullable BiFunction<Id, SignalMessage, @Nullable DataChannelListener> incomingHandler;
+	private final @Nullable Consumer<IncomingOffer> incomingOfferHandler;
 
 	// channelsBySession uses ConcurrentHashMap so getActiveChannels() can snapshot safely from any thread.
 	// All mutations to channelsBySession, admittingOffers, and negotiationsByPeer run exclusively on context.
@@ -82,7 +83,7 @@ public final class DataChannelManager implements AutoCloseable {
 		this.deviceIdentity = Objects.requireNonNull(builder.deviceIdentity, "deviceIdentity");
 		this.signaling = builder.signaling;
 		this.config = builder.config;
-		this.incomingHandler = builder.incomingHandler;
+		this.incomingOfferHandler = builder.incomingOfferHandler;
 
 		// Create an owned ICE server provider after initializing the context if no provider was supplied
 		// and the ICE service is configured.
@@ -134,28 +135,86 @@ public final class DataChannelManager implements AutoCloseable {
 	}
 
 	/**
-	 * Opens a new {@link DataChannel} to {@code remotePeerId} and returns a future that completes
-	 * once the channel reaches {@link ChannelState#CONNECTED}.
+	 * Opens a new {@link DataChannel} to {@code remotePeerId} using the manager's default
+	 * {@link DataChannelConfig} and returns a future that completes once the channel reaches
+	 * {@link ChannelState#CONNECTED}.
 	 *
-	 * <p>If both peers initiate an offer simultaneously (glare), deterministic comparison of
-	 * {@code (tieBreaker, peerId)} keeps one peer as offerer and transparently transitions the
-	 * other to answerer using the same {@code listener}, so both callers' futures complete with a
-	 * connected channel.
+	 * <p>If both peers initiate an offer simultaneously (glare) with the same ALPN and no
+	 * {@code appData}, deterministic comparison of {@code (tieBreaker, peerId)} keeps one peer as
+	 * offerer and transparently transitions the other to answerer using the same {@code listener},
+	 * so both callers' futures complete with a single connected channel.
 	 *
 	 * @param remotePeerId target Boson peer ID
 	 * @param listener     lifecycle, stream, and datagram listener for the channel
 	 * @return a future completing with the connected {@link DataChannel}
 	 */
 	public CompletableFuture<DataChannel> openChannel(Id remotePeerId, DataChannelListener listener) {
+		return openChannel(remotePeerId, config, null, listener);
+	}
+
+	/**
+	 * Opens a new {@link DataChannel} to {@code remotePeerId} using a per-channel
+	 * {@link DataChannelConfig} override (for example, to select a specific ALPN, congestion
+	 * control algorithm, or connect timeout).
+	 *
+	 * @param remotePeerId target Boson peer ID
+	 * @param channelConfig channel configuration for this channel
+	 * @param listener     lifecycle, stream, and datagram listener for the channel
+	 * @return a future completing with the connected {@link DataChannel}
+	 */
+	public CompletableFuture<DataChannel> openChannel(Id remotePeerId, DataChannelConfig channelConfig,
+			DataChannelListener listener) {
+		return openChannel(remotePeerId, channelConfig, null, listener);
+	}
+
+	/**
+	 * Opens a new {@link DataChannel} to {@code remotePeerId} using the manager's default
+	 * configuration with a custom QUIC ALPN protocol identifier and optional opaque application
+	 * data carried in the {@link SignalType#OFFER}.
+	 *
+	 * @param remotePeerId target Boson peer ID
+	 * @param alpn         non-empty QUIC ALPN protocol identifier
+	 * @param appData      optional application data bytes (at most {@value SignalMessage#MAX_APP_DATA_BYTES} bytes),
+	 *                     or {@code null}
+	 * @param listener     lifecycle, stream, and datagram listener for the channel
+	 * @return a future completing with the connected {@link DataChannel}
+	 */
+	public CompletableFuture<DataChannel> openChannel(Id remotePeerId, String alpn,
+			byte @Nullable [] appData, DataChannelListener listener) {
+		Objects.requireNonNull(alpn, "alpn");
+		DataChannelConfig derived = config.toBuilder().alpn(alpn).build();
+		return openChannel(remotePeerId, derived, appData, listener);
+	}
+
+	/**
+	 * Opens a new {@link DataChannel} to {@code remotePeerId} using a per-channel
+	 * {@link DataChannelConfig} and optional opaque application data carried in the
+	 * {@link SignalType#OFFER}.
+	 *
+	 * <p>If simultaneous offers occur with different ALPNs or with {@code appData} present on
+	 * either side, glare resolution orders the two negotiations rather than collapsing them, so
+	 * both sessions are admitted independently through the peer's incoming offer handler.
+	 *
+	 * @param remotePeerId  target Boson peer ID
+	 * @param channelConfig channel configuration for this channel
+	 * @param appData       optional application data bytes (at most {@value SignalMessage#MAX_APP_DATA_BYTES} bytes),
+	 *                      or {@code null}
+	 * @param listener      lifecycle, stream, and datagram listener for the channel
+	 * @return a future completing with the connected {@link DataChannel}
+	 */
+	public CompletableFuture<DataChannel> openChannel(Id remotePeerId, DataChannelConfig channelConfig,
+			byte @Nullable [] appData, DataChannelListener listener) {
 		Objects.requireNonNull(remotePeerId, "remotePeerId");
+		Objects.requireNonNull(channelConfig, "channelConfig");
 		Objects.requireNonNull(listener, "listener");
+		byte[] appDataCopy = IncomingOffer.copyAndValidateAppData(appData);
 		if (closed) {
 			return ContextualFuture.failedFuture(
 					new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
 		}
 
 		Promise<DataChannel> promise = context.promise();
-		PendingOutbound pending = new PendingOutbound(remotePeerId, listener, promise);
+		PendingOutbound pending = new PendingOutbound(remotePeerId, channelConfig, appDataCopy, listener, promise);
 
 		runOnContext(() -> {
 			if (closed) {
@@ -237,7 +296,7 @@ public final class DataChannelManager implements AutoCloseable {
 
 			DataChannel created = new DataChannel(
 					context.vertx(), deviceIdentity, pending.remotePeerId, sessionId,
-					true, tieBreaker, config, null,
+					true, tieBreaker, pending.config, pending.appData,
 					signaling, iceServerProvider, pending.listener,
 					ch -> runOnContext(() -> channelsBySession.remove(sessionId, ch)));
 			channel = created;
@@ -251,11 +310,12 @@ public final class DataChannelManager implements AutoCloseable {
 				return false;
 			}
 			pending.channel = created;
+			pending.remoteResponded = false;
 			channelsBySession.put(sessionId, created);
 
 			created.readyFuture().onComplete(ar -> runOnContext(() -> {
-				if (pending.claimed) {
-					// Glare handler has already claimed result and chained the replacement answerer channel.
+				if (pending.claimed || pending.channel != created) {
+					// Glare handler has already claimed result (collapsible) or requeued pending (non-collapsible).
 					return;
 				}
 				pending.claimed = true;
@@ -339,6 +399,16 @@ public final class DataChannelManager implements AutoCloseable {
 						msg.getType(), fromPeerId, existing.getRemotePeerId());
 				return;
 			}
+			if ((msg.getType() == SignalType.ANSWER || msg.getType() == SignalType.CLOSE)
+					&& existing.isOfferer()) {
+				PeerNegotiationState peerState = negotiationsByPeer.get(fromPeerId);
+				if (peerState != null && peerState.outboundActive) {
+					PendingOutbound head = peerState.outboundQueue.peekFirst();
+					if (head != null && head.channel == existing) {
+						head.remoteResponded = true;
+					}
+				}
+			}
 			existing.handleSignal(msg);
 		});
 	}
@@ -392,19 +462,18 @@ public final class DataChannelManager implements AutoCloseable {
 		AdmittingOffer mine = new AdmittingOffer(fromPeerId);
 		admittingOffers.put(sessionId, mine);
 
-		boolean inboundReserved = false;
-		boolean inboundHandedOff = false;
-		try {
-			if (glare.yieldedOutbound != null) {
+		if (glare.yieldedOutbound != null) {
+			try {
 				PendingOutbound outbound = glare.yieldedOutbound;
 				DataChannel localOfferChannel = outbound.channel;
 				log.debug("Glare with {}: remote offer wins; switching to answerer", fromPeerId);
 				if (localOfferChannel != null) {
-					localOfferChannel.yieldSilentlyForGlare();
+					localOfferChannel.yieldSilentlyForGlare(false);
 				}
 				DataChannel answerer;
 				try {
-					answerer = acceptOfferWithListener(fromPeerId, sessionId, offer, outbound.listener);
+					answerer = acceptOfferWithListener(fromPeerId, sessionId, offer,
+							outbound.config, null, outbound.listener);
 				} catch (ChannelException | RuntimeException e) {
 					try {
 						outbound.result.tryFail(e);
@@ -432,16 +501,29 @@ public final class DataChannelManager implements AutoCloseable {
 						finishPendingOutbound(outbound);
 					}
 				}));
-				return;
+			} finally {
+				finishAdmittingOffer(fromPeerId, sessionId, mine);
 			}
+			return;
+		}
 
-			inboundReserved = true;
-			inboundHandedOff = admitReservedInboundOffer(fromPeerId, sessionId, offer, mine);
-		} finally {
+		if (glare.requeuedOutboundChannel != null) {
+			DataChannel yielded = glare.requeuedOutboundChannel;
+			log.debug("Non-collapsible glare with {}: remote offer goes first; deferring local outbound retry",
+					fromPeerId);
+			channelsBySession.remove(yielded.getSessionId(), yielded);
+			yielded.yieldSilentlyForGlare(true);
+		}
+
+		boolean staysActive = false;
+		try {
+			staysActive = startInboundAdmission(fromPeerId, sessionId, offer, mine);
+		} catch (RuntimeException e) {
+			log.warn("Unexpected error admitting incoming offer from {}", fromPeerId, e);
 			finishAdmittingOffer(fromPeerId, sessionId, mine);
-			if (inboundReserved && !inboundHandedOff) {
-				finishInboundNegotiation(fromPeerId);
-			}
+		}
+		if (!staysActive) {
+			finishInboundNegotiation(fromPeerId);
 		}
 	}
 
@@ -453,7 +535,7 @@ public final class DataChannelManager implements AutoCloseable {
 		return bufferIntoAdmitting(admitting, fromPeerId, msg);
 	}
 
-	private static boolean bufferIntoAdmitting(AdmittingOffer admitting, Id fromPeerId, SignalMessage msg) {
+	private boolean bufferIntoAdmitting(AdmittingOffer admitting, Id fromPeerId, SignalMessage msg) {
 		if (!admitting.peerId.equals(fromPeerId)) {
 			return true;
 		}
@@ -462,6 +544,10 @@ public final class DataChannelManager implements AutoCloseable {
 		}
 		if (msg.getType() == SignalType.CLOSE) {
 			admitting.closed = true;
+			if (admitting.incomingOffer != null && admitting.incomingOffer.isPending()) {
+				cancelIncomingOffer(admitting.incomingOffer, false, 0);
+				return true;
+			}
 		}
 		admitting.deferred.add(msg);
 		return true;
@@ -506,10 +592,11 @@ public final class DataChannelManager implements AutoCloseable {
 	}
 
 	private @Nullable DataChannel acceptOfferWithListener(Id fromPeerId, String sessionId,
-														  SignalMessage offer, DataChannelListener listener) throws ChannelException {
+			SignalMessage offer, DataChannelConfig channelConfig, byte @Nullable [] answerAppData,
+			DataChannelListener listener) throws ChannelException {
 		DataChannel answerer = new DataChannel(
 				context.vertx(), deviceIdentity, fromPeerId, offer.getSessionId(),
-				false, 0L, config, null,
+				false, 0L, channelConfig, answerAppData,
 				signaling, iceServerProvider, listener,
 				ch -> runOnContext(() -> channelsBySession.remove(sessionId, ch)));
 		DataChannel existing = channelsBySession.putIfAbsent(sessionId, answerer);
@@ -529,10 +616,10 @@ public final class DataChannelManager implements AutoCloseable {
 		return answerer;
 	}
 
-	private void sendRejectionClose(Id fromPeerId, String sessionId) {
+	private void sendRejectionClose(Id fromPeerId, String sessionId, int reasonCode) {
 		try {
 			signaling.send(fromPeerId, SignalMessage.builder(SignalType.CLOSE, sessionId)
-					.reasonCode(1)
+					.reasonCode(reasonCode)
 					.build())
 					.exceptionally(err -> null);
 		} catch (RuntimeException e) {
@@ -540,49 +627,175 @@ public final class DataChannelManager implements AutoCloseable {
 		}
 	}
 
-	private boolean admitReservedInboundOffer(Id fromPeerId, String sessionId,
+	/**
+	 * Starts admission for a reserved inbound offer.
+	 *
+	 * @return {@code true} if the inbound peer slot remains active (either awaiting an asynchronous
+	 *         {@link IncomingOffer} decision or handed off to a connecting answerer {@link DataChannel});
+	 *         {@code false} if admission already completed synchronously without an active channel
+	 */
+	private boolean startInboundAdmission(Id fromPeerId, String sessionId,
 			SignalMessage offer, AdmittingOffer admitting) {
 		if (closed || isStaleOffer(offer)) {
+			finishAdmittingOffer(fromPeerId, sessionId, admitting);
 			return false;
 		}
 		if (channelsBySession.containsKey(sessionId)) {
+			finishAdmittingOffer(fromPeerId, sessionId, admitting);
 			return false;
 		}
-		if (incomingHandler == null) {
+		if (incomingOfferHandler == null) {
 			log.debug("Rejecting incoming OFFER from {}: no incoming channel handler configured", fromPeerId);
-			sendRejectionClose(fromPeerId, offer.getSessionId());
+			finishAdmittingOffer(fromPeerId, sessionId, admitting);
+			sendRejectionClose(fromPeerId, offer.getSessionId(), 1);
 			return false;
 		}
 
-		DataChannelListener listener;
+		IncomingOffer incomingOffer = new IncomingOffer(this, fromPeerId, sessionId, offer, admitting);
+		admitting.incomingOffer = incomingOffer;
+
+		long timeoutMs = config.getOfferAdmissionTimeout().toMillis();
+		if (timeoutMs > 0L) {
+			incomingOffer.admissionTimerId = context.setTimer(timeoutMs, id -> runOnContext(() -> {
+				incomingOffer.admissionTimerId = -1L;
+				if (incomingOffer.isPending()) {
+					log.debug("Incoming OFFER from {} timed out awaiting admission after {} ms",
+							fromPeerId, timeoutMs);
+					cancelIncomingOffer(incomingOffer, true, 1);
+				}
+			}));
+		}
+
+		incomingOffer.inCallback = true;
 		try {
-			listener = incomingHandler.apply(fromPeerId, offer);
+			incomingOfferHandler.accept(incomingOffer);
 		} catch (RuntimeException e) {
 			log.warn("Incoming channel handler threw for peer {}", fromPeerId, e);
-			listener = null;
-		}
-		if (listener == null) {
-			sendRejectionClose(fromPeerId, offer.getSessionId());
-			return false;
+			if (incomingOffer.isPending()) {
+				rejectIncomingOffer(incomingOffer, 1);
+			}
+		} finally {
+			incomingOffer.inCallback = false;
 		}
 
-		if (admitting.closed) {
-			log.debug("Inbound OFFER from {} was canceled by CLOSE during admission", fromPeerId);
-			return false;
+		if (incomingOffer.isPending()) {
+			return true;
 		}
+		return incomingOffer.handedOff;
+	}
+
+	void acceptIncomingOffer(IncomingOffer incomingOffer, DataChannelConfig channelConfig,
+			DataChannelListener listener, byte @Nullable [] answerAppData, Promise<DataChannel> promise) {
+		if (incomingOffer.state != IncomingOffer.State.PENDING) {
+			promise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED,
+					"Incoming offer is no longer pending (state=" + incomingOffer.state + ")"));
+			return;
+		}
+		if (closed) {
+			cancelIncomingOffer(incomingOffer, false, 0);
+			promise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
+			return;
+		}
+
+		incomingOffer.state = IncomingOffer.State.ACCEPTED;
+		cancelAdmissionTimer(incomingOffer);
 
 		DataChannel answerer;
 		try {
-			answerer = acceptOfferWithListener(fromPeerId, sessionId, offer, listener);
+			answerer = acceptOfferWithListener(incomingOffer.remotePeerId, incomingOffer.sessionId,
+					incomingOffer.offer, channelConfig, answerAppData, listener);
 		} catch (ChannelException | RuntimeException e) {
-			log.warn("Failed to start answerer channel for peer {}", fromPeerId, e);
-			return false;
+			log.warn("Failed to start answerer channel for peer {}", incomingOffer.remotePeerId, e);
+			finishAdmittingOffer(incomingOffer.remotePeerId, incomingOffer.sessionId, incomingOffer.admitting);
+			promise.tryFail(e);
+			if (!incomingOffer.inCallback) {
+				finishInboundNegotiation(incomingOffer.remotePeerId);
+			}
+			return;
 		}
-		if (answerer != null) {
-			answerer.readyFuture().onComplete(ar -> runOnContext(() -> finishInboundNegotiation(fromPeerId)));
-			return true;
+
+		finishAdmittingOffer(incomingOffer.remotePeerId, incomingOffer.sessionId, incomingOffer.admitting);
+
+		if (answerer == null) {
+			promise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED,
+					"Incoming offer could not be accepted"));
+			if (!incomingOffer.inCallback) {
+				finishInboundNegotiation(incomingOffer.remotePeerId);
+			}
+			return;
 		}
-		return false;
+
+		incomingOffer.handedOff = true;
+		answerer.readyFuture().onComplete(ar -> runOnContext(() -> {
+			try {
+				if (ar.failed()) {
+					promise.tryFail(ar.cause());
+				} else {
+					promise.tryComplete(ar.result());
+				}
+			} finally {
+				finishInboundNegotiation(incomingOffer.remotePeerId);
+			}
+		}));
+	}
+
+	void rejectIncomingOffer(IncomingOffer incomingOffer, int reasonCode) {
+		if (incomingOffer.state != IncomingOffer.State.PENDING) {
+			return;
+		}
+		incomingOffer.state = IncomingOffer.State.REJECTED;
+		cancelAdmissionTimer(incomingOffer);
+		finishAdmittingOffer(incomingOffer.remotePeerId, incomingOffer.sessionId, incomingOffer.admitting);
+		sendRejectionClose(incomingOffer.remotePeerId, incomingOffer.offer.getSessionId(), reasonCode);
+		if (!incomingOffer.inCallback && !closed) {
+			finishInboundNegotiation(incomingOffer.remotePeerId);
+		}
+	}
+
+	private void cancelIncomingOffer(IncomingOffer incomingOffer, boolean sendClose, int reasonCode) {
+		if (incomingOffer.state != IncomingOffer.State.PENDING) {
+			return;
+		}
+		incomingOffer.state = IncomingOffer.State.CANCELLED;
+		cancelAdmissionTimer(incomingOffer);
+		incomingOffer.admitting.closed = true;
+		finishAdmittingOffer(incomingOffer.remotePeerId, incomingOffer.sessionId, incomingOffer.admitting);
+		if (sendClose) {
+			sendRejectionClose(incomingOffer.remotePeerId, incomingOffer.offer.getSessionId(), reasonCode);
+		}
+		List<Runnable> handlers = new ArrayList<>(incomingOffer.cancelHandlers);
+		incomingOffer.cancelHandlers.clear();
+		for (Runnable handler : handlers) {
+			invokeCancelHandlerSafely(incomingOffer.remotePeerId, handler);
+		}
+		if (!incomingOffer.inCallback && !closed) {
+			finishInboundNegotiation(incomingOffer.remotePeerId);
+		}
+	}
+
+	void registerOfferCancelHandler(IncomingOffer incomingOffer, Runnable handler) {
+		runOnContext(() -> {
+			if (incomingOffer.state == IncomingOffer.State.CANCELLED) {
+				context.defer(() -> invokeCancelHandlerSafely(incomingOffer.remotePeerId, handler));
+			} else if (incomingOffer.state == IncomingOffer.State.PENDING) {
+				incomingOffer.cancelHandlers.add(handler);
+			}
+		});
+	}
+
+	private void cancelAdmissionTimer(IncomingOffer incomingOffer) {
+		if (incomingOffer.admissionTimerId >= 0L) {
+			context.cancelTimer(incomingOffer.admissionTimerId);
+			incomingOffer.admissionTimerId = -1L;
+		}
+	}
+
+	private static void invokeCancelHandlerSafely(Id peerId, Runnable handler) {
+		try {
+			handler.run();
+		} catch (RuntimeException e) {
+			log.warn("IncomingOffer cancel handler threw for peer {}", peerId, e);
+		}
 	}
 
 	private @Nullable PromotedInbound promoteNextInbound(PeerNegotiationState state) {
@@ -613,16 +826,15 @@ public final class DataChannelManager implements AutoCloseable {
 	private void driveInboundNegotiation(PromotedInbound first) {
 		PromotedInbound current = first;
 		while (current != null) {
-			boolean handedOff = false;
+			boolean staysActive = false;
 			try {
-				handedOff = admitReservedInboundOffer(
+				staysActive = startInboundAdmission(
 						current.queued.fromPeerId, current.queued.sessionId, current.queued.offer, current.admitting);
 			} catch (RuntimeException e) {
 				log.warn("Unexpected error admitting queued offer from {}", current.queued.fromPeerId, e);
-			} finally {
 				finishAdmittingOffer(current.queued.fromPeerId, current.queued.sessionId, current.admitting);
 			}
-			if (handedOff) {
+			if (staysActive) {
 				return;
 			}
 			Id peerId = current.queued.fromPeerId;
@@ -745,18 +957,33 @@ public final class DataChannelManager implements AutoCloseable {
 			Id remotePeerId, String sessionId, SignalMessage offer) {
 		if (state.outboundActive) {
 			PendingOutbound head = state.outboundQueue.peekFirst();
-			if (head != null && head.channel != null && !head.claimed) {
+			if (head != null && head.channel != null && !head.claimed && !head.remoteResponded) {
 				DataChannel localOfferChannel = head.channel;
 				if (localWinsGlare(localOfferChannel.getTieBreaker(), getLocalPeerId(),
 						offer.getTieBreaker(), remotePeerId)) {
 					return GlareResolution.LOCAL_WINS;
 				}
-				head.claimed = true;
-				// Keep head active until replacement answerer finishes negotiating so
-				// queued opens and offers for the same peer remain serialized behind it.
-				return new GlareResolution(false, false, head);
-			} else if (head != null && head.claimed) {
-				// Glare replacement answerer is currently negotiating; serialize this distinct offer.
+				String localAlpn = head.config.getAlpn();
+				String remoteAlpn = offer.getAlpn() != null ? offer.getAlpn() : SignalMessage.DEFAULT_ALPN;
+				boolean collapsible = localAlpn.equals(remoteAlpn)
+						&& head.appData == null
+						&& offer.getAppData() == null;
+				if (collapsible) {
+					head.claimed = true;
+					// Keep head active until replacement answerer finishes negotiating so
+					// queued opens and offers for the same peer remain serialized behind it.
+					return GlareResolution.collapse(head);
+				}
+				// Non-collapsible glare (different ALPN or appData present): let the winning remote
+				// offer proceed through incomingOfferHandler first, then retry head as a fresh offer.
+				head.channel = null;
+				head.remoteResponded = false;
+				state.outboundActive = false;
+				state.inboundActive = true;
+				return GlareResolution.requeueOutbound(localOfferChannel);
+			} else if (head != null) {
+				// Outbound already received ANSWER/CLOSE, is negotiating a glare replacement, or hasn't
+				// started yet: serialize this distinct offer behind it.
 				enqueueOrUpdateInboundOffer(state, remotePeerId, sessionId, offer);
 				return GlareResolution.DEFERRED;
 			}
@@ -805,6 +1032,15 @@ public final class DataChannelManager implements AutoCloseable {
 				signalingSubscription.close();
 			} catch (Exception e) {
 				log.debug("Error closing signaling subscription: {}", e.getMessage());
+			}
+			List<AdmittingOffer> pendingAdmitting = new ArrayList<>(admittingOffers.values());
+			admittingOffers.clear();
+			for (AdmittingOffer admitting : pendingAdmitting) {
+				if (admitting.incomingOffer != null && admitting.incomingOffer.isPending()) {
+					cancelIncomingOffer(admitting.incomingOffer, false, 0);
+				} else {
+					admitting.done = true;
+				}
 			}
 			List<PendingOutbound> queuedOutbounds = new ArrayList<>();
 			for (PeerNegotiationState state : negotiationsByPeer.values()) {
@@ -883,23 +1119,34 @@ public final class DataChannelManager implements AutoCloseable {
 		context.run(action);
 	}
 
+	<T> Promise<T> newPromise() {
+		return context.promise();
+	}
+
 	private static final class PendingOutbound {
 		final Id remotePeerId;
+		final DataChannelConfig config;
+		final byte @Nullable [] appData;
 		final DataChannelListener listener;
 		final Promise<DataChannel> result;
 		@Nullable DataChannel channel;
+		boolean remoteResponded;
 		boolean claimed;
 
-		PendingOutbound(Id remotePeerId, DataChannelListener listener, Promise<DataChannel> result) {
+		PendingOutbound(Id remotePeerId, DataChannelConfig config, byte @Nullable [] appData,
+				DataChannelListener listener, Promise<DataChannel> result) {
 			this.remotePeerId = remotePeerId;
+			this.config = config;
+			this.appData = appData;
 			this.listener = listener;
 			this.result = result;
 		}
 	}
 
-	private static final class AdmittingOffer {
+	static final class AdmittingOffer {
 		final Id peerId;
 		final List<SignalMessage> deferred = new ArrayList<>();
+		@Nullable IncomingOffer incomingOffer;
 		boolean closed;
 		boolean done;
 
@@ -921,18 +1168,29 @@ public final class DataChannelManager implements AutoCloseable {
 
 	@SuppressWarnings("ClassCanBeRecord")
 	private static final class GlareResolution {
-		static final GlareResolution NONE = new GlareResolution(false, false, null);
-		static final GlareResolution LOCAL_WINS = new GlareResolution(true, false, null);
-		static final GlareResolution DEFERRED = new GlareResolution(false, true, null);
+		static final GlareResolution NONE = new GlareResolution(false, false, null, null);
+		static final GlareResolution LOCAL_WINS = new GlareResolution(true, false, null, null);
+		static final GlareResolution DEFERRED = new GlareResolution(false, true, null, null);
 
 		final boolean localWon;
 		final boolean deferred;
 		final @Nullable PendingOutbound yieldedOutbound;
+		final @Nullable DataChannel requeuedOutboundChannel;
 
-		GlareResolution(boolean localWon, boolean deferred, @Nullable PendingOutbound yieldedOutbound) {
+		GlareResolution(boolean localWon, boolean deferred,
+				@Nullable PendingOutbound yieldedOutbound, @Nullable DataChannel requeuedOutboundChannel) {
 			this.localWon = localWon;
 			this.deferred = deferred;
 			this.yieldedOutbound = yieldedOutbound;
+			this.requeuedOutboundChannel = requeuedOutboundChannel;
+		}
+
+		static GlareResolution collapse(PendingOutbound outbound) {
+			return new GlareResolution(false, false, outbound, null);
+		}
+
+		static GlareResolution requeueOutbound(DataChannel channel) {
+			return new GlareResolution(false, false, null, channel);
 		}
 	}
 
@@ -946,7 +1204,7 @@ public final class DataChannelManager implements AutoCloseable {
 		private @Nullable Id iceServicePeerId;
 		private @Nullable String iceServiceUrl;
 		private DataChannelConfig config = DataChannelConfig.defaults();
-		private @Nullable BiFunction<Id, SignalMessage, @Nullable DataChannelListener> incomingHandler;
+		private @Nullable Consumer<IncomingOffer> incomingOfferHandler;
 
 		private Builder(Vertx vertx, SignalingChannel signaling) {
 			this.vertx = Objects.requireNonNull(vertx, "vertx");
@@ -1030,15 +1288,47 @@ public final class DataChannelManager implements AutoCloseable {
 		}
 
 		/**
-		 * Registers the handler invoked for incoming channel offers. Returning a non-null
-		 * {@link DataChannelListener} accepts the channel; returning {@code null} rejects it.
+		 * Registers a synchronous handler invoked for incoming channel offers. Returning a non-null
+		 * {@link DataChannelListener} accepts the channel with the manager's default configuration;
+		 * returning {@code null} rejects it with reason code {@code 1}.
 		 *
-		 * @param handler incoming offer handler
+		 * <p>For asynchronous admission (such as interactive user consent), per-offer configuration
+		 * or ALPN selection, answer {@code appData}, or custom rejection reason codes, use
+		 * {@link #incomingOfferHandler(Consumer)} instead. Calling either method replaces any
+		 * previously registered incoming handler.
+		 *
+		 * @param handler synchronous incoming offer handler, or {@code null} to reject all offers
 		 * @return this builder
 		 */
 		public Builder incomingHandler(
 				@Nullable BiFunction<Id, SignalMessage, @Nullable DataChannelListener> handler) {
-			this.incomingHandler = handler;
+			if (handler == null) {
+				this.incomingOfferHandler = null;
+			} else {
+				this.incomingOfferHandler = offer -> {
+					DataChannelListener listener = handler.apply(offer.getRemotePeerId(), offer.getSignalMessage());
+					if (listener != null) {
+						offer.accept(listener);
+					} else {
+						offer.reject(1);
+					}
+				};
+			}
+			return this;
+		}
+
+		/**
+		 * Registers an asynchronous offer admission handler invoked for incoming channel offers.
+		 * The handler may accept or reject the {@link IncomingOffer} immediately or asynchronously
+		 * from any thread; no ICE/TURN/QUIC activity begins until
+		 * {@link IncomingOffer#accept(DataChannelListener)} is called. Calling this method replaces
+		 * any previously registered incoming handler.
+		 *
+		 * @param handler incoming offer handler, or {@code null} to reject all offers
+		 * @return this builder
+		 */
+		public Builder incomingOfferHandler(@Nullable Consumer<IncomingOffer> handler) {
+			this.incomingOfferHandler = handler;
 			return this;
 		}
 

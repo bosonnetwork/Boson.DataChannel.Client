@@ -51,6 +51,9 @@ public final class DataChannelConfig {
 	/** Default maximum age for incoming signaling offers before they are rejected as stale. */
 	public static final Duration DEFAULT_MAX_OFFER_AGE = Duration.ofMinutes(5);
 
+	/** Default maximum time an incoming offer may remain pending awaiting application admission. */
+	public static final Duration DEFAULT_OFFER_ADMISSION_TIMEOUT = DEFAULT_CONNECT_TIMEOUT;
+
 	/** Default maximum concurrent peer-initiated bidirectional streams. */
 	public static final long DEFAULT_MAX_BIDI_STREAMS = 128L;
 
@@ -75,6 +78,7 @@ public final class DataChannelConfig {
 	private final Duration idleTimeout;
 	private final Duration keepaliveInterval;
 	private final Duration maxOfferAge;
+	private final Duration offerAdmissionTimeout;
 	private final long maxBidiStreams;
 	private final long maxUniStreams;
 	private final long initialMaxData;
@@ -93,6 +97,7 @@ public final class DataChannelConfig {
 		this.idleTimeout = builder.idleTimeout;
 		this.keepaliveInterval = builder.keepaliveInterval;
 		this.maxOfferAge = builder.maxOfferAge;
+		this.offerAdmissionTimeout = builder.offerAdmissionTimeout;
 		this.maxBidiStreams = builder.maxBidiStreams;
 		this.maxUniStreams = builder.maxUniStreams;
 		this.initialMaxData = builder.initialMaxData;
@@ -136,6 +141,7 @@ public final class DataChannelConfig {
 		builder.idleTimeout = this.idleTimeout;
 		builder.keepaliveInterval = this.keepaliveInterval;
 		builder.maxOfferAge = this.maxOfferAge;
+		builder.offerAdmissionTimeout = this.offerAdmissionTimeout;
 		builder.maxBidiStreams = this.maxBidiStreams;
 		builder.maxUniStreams = this.maxUniStreams;
 		builder.initialMaxData = this.initialMaxData;
@@ -229,6 +235,13 @@ public final class DataChannelConfig {
 		return maxOfferAge;
 	}
 
+	/**
+	 * @return maximum time an incoming offer may await asynchronous admission ({@link Duration#ZERO} disables timeout)
+	 */
+	public Duration getOfferAdmissionTimeout() {
+		return offerAdmissionTimeout;
+	}
+
 	/** Builder for immutable {@link DataChannelConfig} instances. */
 	public static final class Builder {
 		private String alpn = DEFAULT_ALPN;
@@ -237,6 +250,7 @@ public final class DataChannelConfig {
 		private Duration idleTimeout = DEFAULT_IDLE_TIMEOUT;
 		private Duration keepaliveInterval = DEFAULT_KEEPALIVE_INTERVAL;
 		private Duration maxOfferAge = DEFAULT_MAX_OFFER_AGE;
+		private Duration offerAdmissionTimeout = DEFAULT_OFFER_ADMISSION_TIMEOUT;
 		private long maxBidiStreams = DEFAULT_MAX_BIDI_STREAMS;
 		private long maxUniStreams = DEFAULT_MAX_UNI_STREAMS;
 		private long initialMaxData = DEFAULT_INITIAL_MAX_DATA;
@@ -337,6 +351,22 @@ public final class DataChannelConfig {
 				throw new IllegalArgumentException("maxOfferAge must be non-negative");
 			}
 			this.maxOfferAge = maxOfferAge;
+			return this;
+		}
+
+		/**
+		 * Sets the maximum duration an incoming offer may stay pending awaiting asynchronous
+		 * admission via {@link IncomingOffer} ({@link Duration#ZERO} disables the timeout).
+		 *
+		 * @param offerAdmissionTimeout non-negative duration
+		 * @return this builder
+		 */
+		public Builder offerAdmissionTimeout(Duration offerAdmissionTimeout) {
+			Objects.requireNonNull(offerAdmissionTimeout, "offerAdmissionTimeout");
+			if (offerAdmissionTimeout.isNegative()) {
+				throw new IllegalArgumentException("offerAdmissionTimeout must be non-negative");
+			}
+			this.offerAdmissionTimeout = offerAdmissionTimeout;
 			return this;
 		}
 

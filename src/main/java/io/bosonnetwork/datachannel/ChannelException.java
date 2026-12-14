@@ -47,6 +47,8 @@ public class ChannelException extends BosonException {
 		TIMEOUT,
 		/** The channel or stream has been closed. */
 		CLOSED,
+		/** The remote peer explicitly rejected the channel offer. */
+		REJECTED,
 		/** A QUIC stream was reset or stopped by the peer. */
 		STREAM_RESET,
 		/** An outgoing QUIC datagram exceeds the current path/peer maximum datagram size. */
