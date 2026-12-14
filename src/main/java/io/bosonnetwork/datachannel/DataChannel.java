@@ -521,12 +521,12 @@ public final class DataChannel implements AutoCloseable {
 	}
 
 	// Called by DataChannelManager when this offer yields to a winning simultaneous remote offer.
-	void yieldSilentlyForGlare() {
+	void yieldSilentlyForGlare(boolean retireSignal) {
 		runOnContext(() -> {
 			silentYield = true;
 			ChannelException err = new ChannelException(ChannelException.ErrorCode.GLARE_YIELDED,
 					"Yielded to simultaneous remote offer");
-			initiateGracefulClose(0L, "glare yielded", err, true);
+			initiateGracefulClose(0L, "glare yielded", err, !retireSignal);
 		});
 	}
 
@@ -609,8 +609,13 @@ public final class DataChannel implements AutoCloseable {
 						log.debug("Ignoring signaling CLOSE from {} on already-connected channel", remotePeerId);
 						break;
 					}
-					log.debug("Received signaling CLOSE from {} (reason={})", remotePeerId, msg.getReasonCode());
-					initiateGracefulClose(0L, "remote signaling close", null, true);
+					int reasonCode = msg.getReasonCode();
+					log.debug("Received signaling CLOSE from {} (reason={})", remotePeerId, reasonCode);
+					Throwable closeCause = reasonCode != 0
+							? new ChannelException(ChannelException.ErrorCode.REJECTED, reasonCode,
+									"Channel offer rejected by peer (reason=" + reasonCode + ")", null)
+							: null;
+					initiateGracefulClose(0L, "remote signaling close", closeCause, true);
 					break;
 				default:
 					log.debug("Ignoring unexpected signal type {} on active channel", msg.getType());

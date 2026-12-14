@@ -75,6 +75,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -788,7 +789,9 @@ class DataChannelIntegrationTest {
 			CompletionException ex = assertThrows(CompletionException.class,
 					() -> aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).join());
             assertInstanceOf(ChannelException.class, ex.getCause());
-			assertEquals(ChannelException.ErrorCode.CLOSED, ((ChannelException) ex.getCause()).getCode());
+			ChannelException ce = (ChannelException) ex.getCause();
+			assertEquals(ChannelException.ErrorCode.REJECTED, ce.getCode());
+			assertEquals(1L, ce.getApplicationErrorCode());
 			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
 			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
 		}
@@ -2265,6 +2268,501 @@ class DataChannelIntegrationTest {
 				aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
 				bobMgr.closeAll().get(5, TimeUnit.SECONDS);
 			}
+		}
+	}
+
+	@Test
+	void perChannelAlpnAndBidirectionalAppDataExchange() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		InMemorySignalingBus bus = newBus();
+
+		byte[] offerAppData = "tunnel:forward:127.0.0.1:8080".getBytes(StandardCharsets.UTF_8);
+		byte[] answerAppData = "bound:127.0.0.1:54321".getBytes(StandardCharsets.UTF_8);
+		CompletableFuture<DataChannel> bobTunnelChFut = new CompletableFuture<>();
+		CompletableFuture<DataChannel> bobDefaultChFut = new CompletableFuture<>();
+
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
+				.userId(alice.getId())
+				.deviceIdentity(alice)
+				.config(loopbackConfig())
+				.build();
+			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
+					.userId(bob.getId())
+					.deviceIdentity(bob)
+					.config(loopbackConfig())
+					.incomingOfferHandler(offer -> {
+						if ("boson-tunnel/1".equals(offer.getAlpn())) {
+							DataChannelConfig tunnelCfg = offer.getDefaultConfig().toBuilder()
+									.alpn("boson-tunnel/1")
+									.congestionControl(CongestionControl.BBR2)
+									.build();
+							offer.accept(tunnelCfg, new DataChannelListener() {
+								@Override
+								public void onStream(DataChannel ch, DataStream stream) {
+									stream.pipeTo(stream);
+								}
+							}, answerAppData).whenComplete((ch, err) -> {
+								if (err != null) {
+									bobTunnelChFut.completeExceptionally(err);
+								} else {
+									bobTunnelChFut.complete(ch);
+								}
+							});
+						} else {
+							offer.accept(new DataChannelListener() {
+								@Override
+								public void onStream(DataChannel ch, DataStream stream) {
+									stream.pipeTo(stream);
+								}
+							}).whenComplete((ch, err) -> {
+								if (err != null) {
+									bobDefaultChFut.completeExceptionally(err);
+								} else {
+									bobDefaultChFut.complete(ch);
+								}
+							});
+						}
+					})
+					.build()) {
+
+			DataChannel aliceTunnelCh = aliceMgr.openChannel(
+					bob.getId(), "boson-tunnel/1", offerAppData, new DataChannelListener() {})
+					.get(15, TimeUnit.SECONDS);
+			DataChannel bobTunnelCh = bobTunnelChFut.get(15, TimeUnit.SECONDS);
+
+			assertEquals("boson-tunnel/1", aliceTunnelCh.getAlpn());
+			assertEquals("boson-tunnel/1", bobTunnelCh.getAlpn());
+			assertArrayEquals(offerAppData, aliceTunnelCh.getLocalAppData());
+			assertArrayEquals(answerAppData, aliceTunnelCh.getRemoteAppData());
+			assertArrayEquals(answerAppData, bobTunnelCh.getLocalAppData());
+			assertArrayEquals(offerAppData, bobTunnelCh.getRemoteAppData());
+
+			// A second channel on the same manager uses the default ALPN and null appData.
+			DataChannel aliceDefaultCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {})
+					.get(15, TimeUnit.SECONDS);
+			DataChannel bobDefaultCh = bobDefaultChFut.get(15, TimeUnit.SECONDS);
+			assertEquals(DataChannelConfig.DEFAULT_ALPN, aliceDefaultCh.getAlpn());
+			assertEquals(DataChannelConfig.DEFAULT_ALPN, bobDefaultCh.getAlpn());
+			assertNull(aliceDefaultCh.getLocalAppData());
+			assertNull(aliceDefaultCh.getRemoteAppData());
+			assertNull(bobDefaultCh.getLocalAppData());
+			assertNull(bobDefaultCh.getRemoteAppData());
+
+			DataStream s1 = aliceTunnelCh.openStream().get(5, TimeUnit.SECONDS);
+			CompletableFuture<byte[]> r1 = readAllStream(s1);
+			await(s1.end(Buffer.buffer("via-tunnel")), 5, TimeUnit.SECONDS);
+			assertEquals("via-tunnel", new String(r1.get(5, TimeUnit.SECONDS), StandardCharsets.UTF_8));
+
+			DataStream s2 = aliceDefaultCh.openStream().get(5, TimeUnit.SECONDS);
+			CompletableFuture<byte[]> r2 = readAllStream(s2);
+			await(s2.end(Buffer.buffer("via-default")), 5, TimeUnit.SECONDS);
+			assertEquals("via-default", new String(r2.get(5, TimeUnit.SECONDS), StandardCharsets.UTF_8));
+
+			// Oversized appData fails eagerly without creating a channel.
+			assertThrows(IllegalArgumentException.class, () -> aliceMgr.openChannel(
+					bob.getId(), "boson-tunnel/1", new byte[SignalMessage.MAX_APP_DATA_BYTES + 1],
+					new DataChannelListener() {}));
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void asyncIncomingOfferDelaysIceUntilAcceptedAndRejectsWithoutIce() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		InMemorySignalingBus bus = newBus();
+
+		AtomicInteger bobIceFetchCount = new AtomicInteger();
+		IceServerProvider bobIceProvider = () -> {
+			bobIceFetchCount.incrementAndGet();
+			return CompletableFuture.completedFuture(List.of());
+		};
+
+		AtomicReference<CompletableFuture<IncomingOffer>> nextOfferRef = new AtomicReference<>(new CompletableFuture<>());
+		byte[] offerAppData = "req-1".getBytes(StandardCharsets.UTF_8);
+		byte[] answerAppData = "ok-1".getBytes(StandardCharsets.UTF_8);
+
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
+				.userId(alice.getId())
+				.deviceIdentity(alice)
+				.config(loopbackConfig())
+				.build();
+			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
+					.userId(bob.getId())
+					.deviceIdentity(bob)
+					.iceServerProvider(bobIceProvider)
+					.config(loopbackConfig())
+					.incomingOfferHandler(offer -> nextOfferRef.get().complete(offer))
+					.build()) {
+
+			// 1. Async acceptance: Bob receives offer and trickled candidates without starting ICE until accepted.
+			CompletableFuture<DataChannel> aliceChFut = aliceMgr.openChannel(
+					bob.getId(), "boson-tunnel/1", offerAppData, new DataChannelListener() {});
+			IncomingOffer offer1 = nextOfferRef.get().get(5, TimeUnit.SECONDS);
+			assertTrue(offer1.isPending());
+			assertFalse(offer1.isCancelled());
+			assertEquals("boson-tunnel/1", offer1.getAlpn());
+			assertArrayEquals(offerAppData, offer1.getAppData());
+
+			// Wait briefly to allow Alice's trickled candidates to arrive while offer1 is pending.
+			Thread.sleep(200);
+			assertEquals(0, bobIceFetchCount.get(),
+					"Bob must not start ICE/TURN gathering before offer.accept() is invoked");
+			assertFalse(aliceChFut.isDone());
+
+			DataChannelConfig bobTunnelCfg = offer1.getDefaultConfig().toBuilder().alpn("boson-tunnel/1").build();
+			CompletableFuture<DataChannel> bobChFut = offer1.accept(bobTunnelCfg, new DataChannelListener() {
+				@Override
+				public void onStream(DataChannel ch, DataStream stream) {
+					stream.pipeTo(stream);
+				}
+			}, answerAppData);
+
+			DataChannel aliceCh = aliceChFut.get(15, TimeUnit.SECONDS);
+			DataChannel bobCh = bobChFut.get(15, TimeUnit.SECONDS);
+			assertEquals(1, bobIceFetchCount.get());
+			assertFalse(offer1.isPending());
+			assertArrayEquals(answerAppData, aliceCh.getRemoteAppData());
+			assertArrayEquals(offerAppData, bobCh.getRemoteAppData());
+
+			// Second accept() on an already-accepted offer must fail cleanly without disrupting the channel.
+			CompletionException dupAccept = assertThrows(CompletionException.class,
+					() -> offer1.accept(bobTunnelCfg, new DataChannelListener() {}, null).join());
+			assertInstanceOf(ChannelException.class, dupAccept.getCause());
+			assertEquals(ChannelException.ErrorCode.CLOSED, ((ChannelException) dupAccept.getCause()).getCode());
+
+			DataStream s = aliceCh.openStream().get(5, TimeUnit.SECONDS);
+			CompletableFuture<byte[]> echoed = readAllStream(s);
+			await(s.end(Buffer.buffer("after-async-accept")), 5, TimeUnit.SECONDS);
+			assertEquals("after-async-accept", new String(echoed.get(5, TimeUnit.SECONDS), StandardCharsets.UTF_8));
+
+			// 2. Async rejection with custom reason code: zero ICE/TURN activity on Bob, REJECTED(42) on Alice.
+			nextOfferRef.set(new CompletableFuture<>());
+			CompletableFuture<DataChannel> aliceRejectedFut = aliceMgr.openChannel(
+					bob.getId(), "boson-tunnel/1", "req-2".getBytes(StandardCharsets.UTF_8),
+					new DataChannelListener() {});
+			IncomingOffer offer2 = nextOfferRef.get().get(5, TimeUnit.SECONDS);
+			Thread.sleep(100);
+			assertEquals(1, bobIceFetchCount.get(), "Pending offer2 must not start ICE before decision");
+
+			assertThrows(IllegalArgumentException.class, () -> offer2.reject(0));
+			offer2.reject(42);
+			CompletionException rejEx = assertThrows(CompletionException.class, aliceRejectedFut::join);
+			assertInstanceOf(ChannelException.class, rejEx.getCause());
+			ChannelException rejCe = (ChannelException) rejEx.getCause();
+			assertEquals(ChannelException.ErrorCode.REJECTED, rejCe.getCode());
+			assertEquals(42L, rejCe.getApplicationErrorCode());
+			assertEquals(1, bobIceFetchCount.get(), "Rejected offer must never start ICE/TURN on acceptor");
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void pendingIncomingOfferCancelsOnRemoteCloseTimeoutAndManagerClose() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		InMemorySignalingBus bus = newBus();
+
+		AtomicReference<CompletableFuture<IncomingOffer>> nextOfferRef = new AtomicReference<>(new CompletableFuture<>());
+
+		// 1. Remote timeout/CLOSE cancels pending IncomingOffer and releases Bob's peer slot.
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
+				.userId(alice.getId())
+				.deviceIdentity(alice)
+				.config(loopbackConfig())
+				.build();
+			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
+					.userId(bob.getId())
+					.deviceIdentity(bob)
+					.config(loopbackConfig())
+					.incomingOfferHandler(offer -> nextOfferRef.get().complete(offer))
+					.build()) {
+
+			DataChannelConfig shortAliceCfg = loopbackConfig().toBuilder()
+					.connectTimeout(Duration.ofMillis(350))
+					.build();
+			CompletableFuture<DataChannel> timedOutOpen = aliceMgr.openChannel(
+					bob.getId(), shortAliceCfg, new DataChannelListener() {});
+			IncomingOffer offer1 = nextOfferRef.get().get(5, TimeUnit.SECONDS);
+			CountDownLatch cancelledLatch = new CountDownLatch(1);
+			offer1.onCancelled(cancelledLatch::countDown);
+
+			CompletionException timeoutEx = assertThrows(CompletionException.class, timedOutOpen::join);
+			assertInstanceOf(ChannelException.class, timeoutEx.getCause());
+			assertEquals(ChannelException.ErrorCode.TIMEOUT, ((ChannelException) timeoutEx.getCause()).getCode());
+			assertTrue(cancelledLatch.await(5, TimeUnit.SECONDS),
+					"Remote CLOSE on timeout must trigger IncomingOffer.onCancelled()");
+			assertTrue(offer1.isCancelled());
+			assertFalse(offer1.isPending());
+
+			// Late onCancelled() registration on an already-cancelled offer still runs promptly.
+			CountDownLatch lateCancelLatch = new CountDownLatch(1);
+			offer1.onCancelled(lateCancelLatch::countDown);
+			assertTrue(lateCancelLatch.await(5, TimeUnit.SECONDS));
+
+			// Accepting a cancelled offer must fail with CLOSED.
+			CompletionException lateAccept = assertThrows(CompletionException.class,
+					() -> offer1.accept(new DataChannelListener() {}).join());
+			assertInstanceOf(ChannelException.class, lateAccept.getCause());
+			assertEquals(ChannelException.ErrorCode.CLOSED, ((ChannelException) lateAccept.getCause()).getCode());
+
+			// Peer slot must be freed: a subsequent offer connects normally.
+			nextOfferRef.set(new CompletableFuture<>());
+			CompletableFuture<DataChannel> followUpAlice = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {});
+			IncomingOffer offer2 = nextOfferRef.get().get(5, TimeUnit.SECONDS);
+			CompletableFuture<DataChannel> followUpBob = offer2.accept(new DataChannelListener() {});
+			assertEquals(ChannelState.CONNECTED, followUpAlice.get(15, TimeUnit.SECONDS).getState());
+			assertEquals(ChannelState.CONNECTED, followUpBob.get(15, TimeUnit.SECONDS).getState());
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+
+		// 2. Local offerAdmissionTimeout cancels abandoned pending offer, rejects initiator, and frees peer slot.
+		InMemorySignalingBus bus2 = newBus();
+		AtomicReference<CompletableFuture<IncomingOffer>> nextOfferRef2 = new AtomicReference<>(new CompletableFuture<>());
+		DataChannelConfig bobShortAdmission = loopbackConfig().toBuilder()
+				.offerAdmissionTimeout(Duration.ofMillis(250))
+				.build();
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus2.endpoint(alice.getId()))
+				.userId(alice.getId())
+				.deviceIdentity(alice)
+				.config(loopbackConfig())
+				.build();
+			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus2.endpoint(bob.getId()))
+					.userId(bob.getId())
+					.deviceIdentity(bob)
+					.config(bobShortAdmission)
+					.incomingOfferHandler(offer -> nextOfferRef2.get().complete(offer))
+					.build()) {
+
+			CompletableFuture<DataChannel> aliceOpen = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {});
+			IncomingOffer abandoned = nextOfferRef2.get().get(5, TimeUnit.SECONDS);
+			CountDownLatch admissionExpired = new CountDownLatch(1);
+			abandoned.onCancelled(admissionExpired::countDown);
+
+			assertTrue(admissionExpired.await(5, TimeUnit.SECONDS),
+					"Local offerAdmissionTimeout must trigger IncomingOffer.onCancelled()");
+			assertTrue(abandoned.isCancelled());
+			CompletionException rejEx = assertThrows(CompletionException.class, aliceOpen::join);
+			assertInstanceOf(ChannelException.class, rejEx.getCause());
+			assertEquals(ChannelException.ErrorCode.REJECTED, ((ChannelException) rejEx.getCause()).getCode());
+
+			// Next offer succeeds when accepted promptly.
+			nextOfferRef2.set(new CompletableFuture<>());
+			CompletableFuture<DataChannel> aliceNext = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {});
+			IncomingOffer offerNext = nextOfferRef2.get().get(5, TimeUnit.SECONDS);
+			CompletableFuture<DataChannel> bobNext = offerNext.accept(new DataChannelListener() {});
+			assertEquals(ChannelState.CONNECTED, aliceNext.get(15, TimeUnit.SECONDS).getState());
+			assertEquals(ChannelState.CONNECTED, bobNext.get(15, TimeUnit.SECONDS).getState());
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+
+		// 3. Manager closeAll() cancels any pending IncomingOffer.
+		InMemorySignalingBus bus3 = newBus();
+		CompletableFuture<IncomingOffer> pendingAtClose = new CompletableFuture<>();
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus3.endpoint(alice.getId()))
+				.userId(alice.getId())
+				.deviceIdentity(alice)
+				.config(loopbackConfig())
+				.build();
+			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus3.endpoint(bob.getId()))
+					.userId(bob.getId())
+					.deviceIdentity(bob)
+					.config(loopbackConfig())
+					.incomingOfferHandler(pendingAtClose::complete)
+					.build()) {
+
+			CompletableFuture<DataChannel> aliceOpen = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {});
+			IncomingOffer pending = pendingAtClose.get(5, TimeUnit.SECONDS);
+			CountDownLatch cancelledByClose = new CountDownLatch(1);
+			pending.onCancelled(cancelledByClose::countDown);
+
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+			assertTrue(cancelledByClose.await(5, TimeUnit.SECONDS),
+					"closeAll() must cancel pending IncomingOffer");
+			assertTrue(pending.isCancelled());
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			assertThrows(CompletionException.class, aliceOpen::join);
+		}
+	}
+
+	@Test
+	void nonCollapsibleGlareSerializesDifferentAlpnsAndAppDataThroughIncomingHandler() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+
+		// 1. Simultaneous opens with different ALPNs must NOT collapse; both must go through incomingOfferHandler.
+		CountDownLatch bothOffersSent = new CountDownLatch(2);
+		AtomicInteger offersReleased = new AtomicInteger();
+		InMemorySignalingBus bus1 = newBus((from, msg) -> {
+			if (msg.getType() == SignalType.OFFER && offersReleased.incrementAndGet() <= 2) {
+				bothOffersSent.countDown();
+				try {
+					bothOffersSent.await(5, TimeUnit.SECONDS);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+			}
+			return msg;
+		});
+
+		AtomicInteger aliceIncomingCount = new AtomicInteger();
+		AtomicInteger bobIncomingCount = new AtomicInteger();
+		CompletableFuture<DataChannel> aliceAcceptedBob = new CompletableFuture<>();
+		CompletableFuture<DataChannel> bobAcceptedAlice = new CompletableFuture<>();
+
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus1.endpoint(alice.getId()))
+				.userId(alice.getId())
+				.deviceIdentity(alice)
+				.config(loopbackConfig())
+				.incomingOfferHandler(offer -> {
+					aliceIncomingCount.incrementAndGet();
+					DataChannelConfig cfg = offer.getDefaultConfig().toBuilder().alpn(offer.getAlpn()).build();
+					offer.accept(cfg, new DataChannelListener() {
+						@Override
+						public void onStream(DataChannel ch, DataStream stream) {
+							stream.pipeTo(stream);
+						}
+					}, null).whenComplete((ch, err) -> {
+						if (err != null) {
+							aliceAcceptedBob.completeExceptionally(err);
+						} else {
+							aliceAcceptedBob.complete(ch);
+						}
+					});
+				})
+				.build();
+			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus1.endpoint(bob.getId()))
+					.userId(bob.getId())
+					.deviceIdentity(bob)
+					.config(loopbackConfig())
+					.incomingOfferHandler(offer -> {
+						bobIncomingCount.incrementAndGet();
+						DataChannelConfig cfg = offer.getDefaultConfig().toBuilder().alpn(offer.getAlpn()).build();
+						offer.accept(cfg, new DataChannelListener() {
+							@Override
+							public void onStream(DataChannel ch, DataStream stream) {
+								stream.pipeTo(stream);
+							}
+						}, null).whenComplete((ch, err) -> {
+							if (err != null) {
+								bobAcceptedAlice.completeExceptionally(err);
+							} else {
+								bobAcceptedAlice.complete(ch);
+							}
+						});
+					})
+					.build()) {
+
+			CompletableFuture<DataChannel> aliceOut = aliceMgr.openChannel(
+					bob.getId(), "boson-alpha/1", null, new DataChannelListener() {});
+			CompletableFuture<DataChannel> bobOut = bobMgr.openChannel(
+					alice.getId(), "boson-beta/1", null, new DataChannelListener() {});
+
+			DataChannel aCh = aliceOut.get(20, TimeUnit.SECONDS);
+			DataChannel bCh = bobOut.get(20, TimeUnit.SECONDS);
+			DataChannel aIn = aliceAcceptedBob.get(20, TimeUnit.SECONDS);
+			DataChannel bIn = bobAcceptedAlice.get(20, TimeUnit.SECONDS);
+
+			assertEquals("boson-alpha/1", aCh.getAlpn());
+			assertEquals("boson-alpha/1", bIn.getAlpn());
+			assertEquals("boson-beta/1", bCh.getAlpn());
+			assertEquals("boson-beta/1", aIn.getAlpn());
+			assertNotEquals(aCh.getSessionId(), bCh.getSessionId(),
+					"Different ALPN glare must establish two distinct channels");
+			assertEquals(1, aliceIncomingCount.get());
+			assertEquals(1, bobIncomingCount.get());
+
+			DataStream sA = aCh.openStream().get(5, TimeUnit.SECONDS);
+			CompletableFuture<byte[]> rA = readAllStream(sA);
+			await(sA.end(Buffer.buffer("alpha")), 5, TimeUnit.SECONDS);
+			assertEquals("alpha", new String(rA.get(5, TimeUnit.SECONDS), StandardCharsets.UTF_8));
+
+			DataStream sB = bCh.openStream().get(5, TimeUnit.SECONDS);
+			CompletableFuture<byte[]> rB = readAllStream(sB);
+			await(sB.end(Buffer.buffer("beta")), 5, TimeUnit.SECONDS);
+			assertEquals("beta", new String(rB.get(5, TimeUnit.SECONDS), StandardCharsets.UTF_8));
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+
+		// 2. Simultaneous opens with same ALPN + appData where Bob rejects Alice's offer while Alice accepts Bob's:
+		//    explicit consent must not be bypassed, and Bob's follow-up offer after rejecting Alice must succeed.
+		CountDownLatch bothAppOffersSent = new CountDownLatch(2);
+		AtomicInteger appOffersReleased = new AtomicInteger();
+		InMemorySignalingBus bus2 = newBus((from, msg) -> {
+			if (msg.getType() == SignalType.OFFER && appOffersReleased.incrementAndGet() <= 2) {
+				bothAppOffersSent.countDown();
+				try {
+					bothAppOffersSent.await(5, TimeUnit.SECONDS);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+			}
+			return msg;
+		});
+
+		byte[] aliceReq = "alice-tunnel-req".getBytes(StandardCharsets.UTF_8);
+		byte[] bobReq = "bob-tunnel-req".getBytes(StandardCharsets.UTF_8);
+		byte[] aliceAns = "alice-accepted-bob".getBytes(StandardCharsets.UTF_8);
+		CompletableFuture<DataChannel> aliceAccepted = new CompletableFuture<>();
+
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus2.endpoint(alice.getId()))
+				.userId(alice.getId())
+				.deviceIdentity(alice)
+				.config(loopbackConfig())
+				.incomingOfferHandler(offer -> {
+					assertArrayEquals(bobReq, offer.getAppData());
+					DataChannelConfig cfg = offer.getDefaultConfig().toBuilder().alpn(offer.getAlpn()).build();
+					offer.accept(cfg, new DataChannelListener() {}, aliceAns).whenComplete((ch, err) -> {
+						if (err != null) {
+							aliceAccepted.completeExceptionally(err);
+						} else {
+							aliceAccepted.complete(ch);
+						}
+					});
+				})
+				.build();
+			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus2.endpoint(bob.getId()))
+					.userId(bob.getId())
+					.deviceIdentity(bob)
+					.config(loopbackConfig())
+					.incomingOfferHandler(offer -> {
+						assertArrayEquals(aliceReq, offer.getAppData());
+						offer.reject(7);
+					})
+					.build()) {
+
+			CompletableFuture<DataChannel> aliceOut = aliceMgr.openChannel(
+					bob.getId(), "boson-tunnel/1", aliceReq, new DataChannelListener() {});
+			CompletableFuture<DataChannel> bobOut = bobMgr.openChannel(
+					alice.getId(), "boson-tunnel/1", bobReq, new DataChannelListener() {});
+
+			CompletionException aliceEx = assertThrows(CompletionException.class, aliceOut::join);
+			assertInstanceOf(ChannelException.class, aliceEx.getCause());
+			ChannelException aliceCe = (ChannelException) aliceEx.getCause();
+			assertEquals(ChannelException.ErrorCode.REJECTED, aliceCe.getCode());
+			assertEquals(7L, aliceCe.getApplicationErrorCode());
+
+			DataChannel bobCh = bobOut.get(20, TimeUnit.SECONDS);
+			DataChannel aliceIn = aliceAccepted.get(20, TimeUnit.SECONDS);
+			assertEquals("boson-tunnel/1", bobCh.getAlpn());
+			assertArrayEquals(bobReq, bobCh.getLocalAppData());
+			assertArrayEquals(aliceAns, bobCh.getRemoteAppData());
+			assertArrayEquals(bobReq, aliceIn.getRemoteAppData());
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
 		}
 	}
 

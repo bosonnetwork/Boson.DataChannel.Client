@@ -44,6 +44,7 @@ class DataChannelConfigTest {
 		assertEquals(DataChannelConfig.DEFAULT_IDLE_TIMEOUT, defaults.getIdleTimeout());
 		assertEquals(DataChannelConfig.DEFAULT_KEEPALIVE_INTERVAL, defaults.getKeepaliveInterval());
 		assertEquals(DataChannelConfig.DEFAULT_MAX_OFFER_AGE, defaults.getMaxOfferAge());
+		assertEquals(DataChannelConfig.DEFAULT_OFFER_ADMISSION_TIMEOUT, defaults.getOfferAdmissionTimeout());
 		assertEquals(DataChannelConfig.DEFAULT_MAX_BIDI_STREAMS, defaults.getMaxBidiStreams());
 		assertEquals(DataChannelConfig.DEFAULT_MAX_UNI_STREAMS, defaults.getMaxUniStreams());
 		assertEquals(DataChannelConfig.DEFAULT_INITIAL_MAX_DATA, defaults.getInitialMaxData());
@@ -72,6 +73,10 @@ class DataChannelConfigTest {
 		assertEquals(maxAlpn, DataChannelConfig.builder().alpn(maxAlpn).build().getAlpn());
 		assertThrows(IllegalArgumentException.class,
 				() -> DataChannelConfig.builder().alpn("a".repeat(SignalMessage.MAX_ALPN_BYTES + 1)));
+		assertThrows(IllegalArgumentException.class,
+				() -> DataChannelConfig.builder().offerAdmissionTimeout(Duration.ofSeconds(-1)));
+		assertEquals(Duration.ZERO,
+				DataChannelConfig.builder().offerAdmissionTimeout(Duration.ZERO).build().getOfferAdmissionTimeout());
 	}
 
 	@Test
@@ -86,6 +91,7 @@ class DataChannelConfigTest {
 				.idleTimeout(Duration.ofSeconds(90))
 				.keepaliveInterval(Duration.ofSeconds(10))
 				.maxOfferAge(Duration.ofMinutes(2))
+				.offerAdmissionTimeout(Duration.ofSeconds(75))
 				.maxBidiStreams(64)
 				.maxUniStreams(32)
 				.initialMaxData(8L * 1024L * 1024L)
@@ -105,6 +111,7 @@ class DataChannelConfigTest {
 		assertEquals(original.getIdleTimeout(), copy.getIdleTimeout());
 		assertEquals(original.getKeepaliveInterval(), copy.getKeepaliveInterval());
 		assertEquals(original.getMaxOfferAge(), copy.getMaxOfferAge());
+		assertEquals(original.getOfferAdmissionTimeout(), copy.getOfferAdmissionTimeout());
 		assertEquals(original.getMaxBidiStreams(), copy.getMaxBidiStreams());
 		assertEquals(original.getMaxUniStreams(), copy.getMaxUniStreams());
 		assertEquals(original.getInitialMaxData(), copy.getInitialMaxData());
