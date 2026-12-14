@@ -37,10 +37,10 @@ import io.vertx.core.Future;
 
 import io.bosonnetwork.Id;
 
-final class DataChannelTestSupport {
+public final class DataChannelTestSupport {
 	private DataChannelTestSupport() {}
 
-	static InetAddress localNonLoopbackIpv4() {
+	public static InetAddress localNonLoopbackIpv4() {
 		try {
 			var ifaces = NetworkInterface.getNetworkInterfaces();
 			while (ifaces.hasMoreElements()) {
@@ -65,7 +65,7 @@ final class DataChannelTestSupport {
 		}
 	}
 
-	static <T> T await(Future<T> future, long timeout, TimeUnit unit) throws Exception {
+	public static <T> T await(Future<T> future, long timeout, TimeUnit unit) throws Exception {
 		return future.toCompletionStage().toCompletableFuture().get(timeout, unit);
 	}
 
@@ -73,20 +73,20 @@ final class DataChannelTestSupport {
 	 * In-memory signaling bus that serializes every message through {@link SignalCodec} on the wire
 	 * and delivers asynchronously to simulate real network signaling.
 	 */
-	static final class InMemorySignalingBus implements AutoCloseable {
+	public static final class InMemorySignalingBus implements AutoCloseable {
 		private final Map<Id, BiConsumer<Id, SignalMessage>> endpoints = new ConcurrentHashMap<>();
 		private final Map<Id, ExecutorService> queues = new ConcurrentHashMap<>();
 		private volatile BiFunction<Id, SignalMessage, SignalMessage> interceptor;
 
-		InMemorySignalingBus() {
+		public InMemorySignalingBus() {
 			this(null);
 		}
 
-		InMemorySignalingBus(BiFunction<Id, SignalMessage, SignalMessage> interceptor) {
+		public InMemorySignalingBus(BiFunction<Id, SignalMessage, SignalMessage> interceptor) {
 			this.interceptor = interceptor;
 		}
 
-		void setInterceptor(BiFunction<Id, SignalMessage, SignalMessage> interceptor) {
+		public void setInterceptor(BiFunction<Id, SignalMessage, SignalMessage> interceptor) {
 			this.interceptor = interceptor;
 		}
 
@@ -99,7 +99,7 @@ final class DataChannelTestSupport {
 			endpoints.clear();
 		}
 
-		SignalingChannel endpoint(Id localId) {
+		public SignalingChannel endpoint(Id localId) {
 			return new SignalingChannel() {
 				@Override
 				public CompletableFuture<Void> send(Id remotePeerId, SignalMessage message) {

@@ -137,7 +137,7 @@ class DataChannelStressTest {
 					.userId(alice.getId()).deviceIdentity(alice).config(config).build();
 				DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
 						.userId(bob.getId()).deviceIdentity(bob).config(config)
-						.incomingHandler((from, offer) -> listener).build()) {
+						.incomingOfferHandler(offer -> offer.accept(listener)).build()) {
 			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), listener).get(15, TimeUnit.SECONDS);
 			DataChannel bobCh = bobConnected.get(5, TimeUnit.SECONDS);
 			Set<Long> streamIds = new HashSet<>();

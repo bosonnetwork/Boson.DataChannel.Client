@@ -172,7 +172,7 @@ class DataChannelIntegrationTest {
 					.userId(bob.getId())
 					.deviceIdentity(bob)
 					.config(loopbackConfig())
-					.incomingHandler((from, offer) -> bobListener)
+					.incomingOfferHandler(offer -> offer.accept(bobListener))
 					.build()) {
 
 			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), aliceListener).get(15, TimeUnit.SECONDS);
@@ -250,7 +250,7 @@ class DataChannelIntegrationTest {
 					 .userId(bob.getId())
 					 .deviceIdentity(bob)
 					 .config(tightWindowConfig)
-					 .incomingHandler((from, offer) -> bobListener)
+					 .incomingOfferHandler(offer -> offer.accept(bobListener))
 					 .build()) {
 
 			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
@@ -312,7 +312,7 @@ class DataChannelIntegrationTest {
 					 .userId(bob.getId())
 					 .deviceIdentity(bob)
 					 .config(loopbackConfig())
-					 .incomingHandler((from, offer) -> bobListener)
+					 .incomingOfferHandler(offer -> offer.accept(bobListener))
 					 .build()) {
 
 			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), aliceListener).get(15, TimeUnit.SECONDS);
@@ -359,7 +359,7 @@ class DataChannelIntegrationTest {
 					 .userId(bob.getId())
 					 .deviceIdentity(bob)
 					 .config(strictConfig)
-					 .incomingHandler((from, offer) -> new DataChannelListener() {})
+					 .incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {}))
 					 .build()) {
 
 			DataChannel ch = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
@@ -379,7 +379,7 @@ class DataChannelIntegrationTest {
 					.userId(bob.getId())
 					.deviceIdentity(impostor)
 					.config(strictConfig)
-					.incomingHandler((from, offer) -> new DataChannelListener() {})
+					.incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {}))
 					.build()) {
 
 			CompletionException ex = assertThrows(CompletionException.class,
@@ -424,7 +424,7 @@ class DataChannelIntegrationTest {
 					.userId(bob.getId())
 					.deviceIdentity(bob)
 					.config(loopbackConfig())
-					.incomingHandler((from, offer) -> new DataChannelListener() {})
+					.incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {}))
 					.build()) {
 
 			CompletionException ex = assertThrows(CompletionException.class,
@@ -530,12 +530,12 @@ class DataChannelIntegrationTest {
 						.userId(bob.getId())
 						.deviceIdentity(bob)
 						.config(bobHostOnly)
-						.incomingHandler((from, offer) -> new DataChannelListener() {
+						.incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {
 							@Override
 							public void onStream(DataChannel channel, DataStream stream) {
 								readAllStream(stream).thenAccept(bobGotPayload::complete);
 							}
-						})
+						}))
 						.build()) {
 
 				DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {})
@@ -600,7 +600,7 @@ class DataChannelIntegrationTest {
 					.userId(bob.getId())
 					.deviceIdentity(bob)
 					.config(tightConfig)
-					.incomingHandler((from, offer) -> bobListener)
+					.incomingOfferHandler(offer -> offer.accept(bobListener))
 					.build()) {
 
 			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
@@ -662,7 +662,7 @@ class DataChannelIntegrationTest {
 					.userId(bob.getId())
 					.deviceIdentity(bob)
 					.config(loopbackConfig())
-					.incomingHandler((from, offer) -> bobListener)
+					.incomingOfferHandler(offer -> offer.accept(bobListener))
 					.build()) {
 
 			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
@@ -710,12 +710,12 @@ class DataChannelIntegrationTest {
 					.userId(bob.getId())
 					.deviceIdentity(bob)
 					.config(bobCfg)
-					.incomingHandler((from, offer) -> new DataChannelListener() {
+					.incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {
 						@Override
 						public void onClosed(DataChannel channel, Throwable cause) {
 							bobCloseCause.complete(cause);
 						}
-					})
+					}))
 					.build()) {
 
 			CompletionException ex = assertThrows(CompletionException.class,
@@ -746,12 +746,12 @@ class DataChannelIntegrationTest {
 					.userId(bob.getId())
 					.deviceIdentity(bob)
 					.config(loopbackConfig())
-					.incomingHandler((from, offer) -> new DataChannelListener() {
+					.incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {
 						@Override
 						public void onClosed(DataChannel channel, Throwable cause) {
 							bobClosedCause.complete(cause);
 						}
-					})
+					}))
 					.build()) {
 
 			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
@@ -773,7 +773,7 @@ class DataChannelIntegrationTest {
 		CryptoIdentity alice = new CryptoIdentity();
 		CryptoIdentity bob = new CryptoIdentity();
 
-		// 1. Incoming offer rejected (incomingHandler returns null -> remote receives signaling CLOSE).
+		// 1. Incoming offer rejected (incomingOfferHandler calls reject -> remote receives signaling CLOSE).
 		InMemorySignalingBus rejectBus = newBus();
 		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, rejectBus.endpoint(alice.getId()))
 				.userId(alice.getId())
@@ -784,7 +784,7 @@ class DataChannelIntegrationTest {
 					.userId(bob.getId())
 					.deviceIdentity(bob)
 					.config(loopbackConfig())
-					.incomingHandler((from, offer) -> null)
+					.incomingOfferHandler(offer -> offer.reject(1))
 					.build()) {
 			CompletionException ex = assertThrows(CompletionException.class,
 					() -> aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).join());
@@ -831,12 +831,12 @@ class DataChannelIntegrationTest {
 					.userId(bob.getId())
 					.deviceIdentity(bob)
 					.config(nonTrickleCfg)
-					.incomingHandler((from, offer) -> new DataChannelListener() {
+					.incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {
 						@Override
 						public void onStream(DataChannel channel, DataStream stream) {
 							readAllStream(stream).thenAccept(bobGot::complete);
 						}
-					})
+					}))
 					.build()) {
 			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
 			DataStream s = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
@@ -871,12 +871,12 @@ class DataChannelIntegrationTest {
 					.userId(bob.getId())
 					.deviceIdentity(bob)
 					.config(bobCfg)
-					.incomingHandler((from, offer) -> new DataChannelListener() {
+					.incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {
 						@Override
 						public void onStream(DataChannel channel, DataStream stream) {
 							bobStream1.complete(stream);
 						}
-					})
+					}))
 					.build()) {
 
 			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
@@ -964,9 +964,9 @@ class DataChannelIntegrationTest {
 							.maxOfferAge(Duration.ofSeconds(60))
 							.bindAddresses(List.of(localNonLoopbackIpv4()))
 							.build())
-					.incomingHandler((from, offer) -> {
+					.incomingOfferHandler(offer -> {
 						bobAcceptedCount.incrementAndGet();
-						return new DataChannelListener() {};
+						offer.accept(new DataChannelListener() {});
 					})
 					.build()) {
 
@@ -994,7 +994,7 @@ class DataChannelIntegrationTest {
 			}
 			assertTrue(sawCloseTombstone, "Closing a connected channel must emit a signaling CLOSE tombstone");
 
-			// 3. Stale incoming OFFER (older than maxOfferAge) must be dropped without invoking incomingHandler.
+			// 3. Stale incoming OFFER (older than maxOfferAge) must be dropped without invoking incomingOfferHandler.
 			int beforeStale = bobAcceptedCount.get();
 			String staleSession = StringUtils.random(16);
 			byte[] dummyFp = new byte[SignalMessage.FINGERPRINT_BYTES];
@@ -1042,7 +1042,7 @@ class DataChannelIntegrationTest {
 				.userId(bob.getId())
 				.deviceIdentity(bob)
 				.config(loopbackConfig())
-				.incomingHandler((from, offer) -> {
+				.incomingOfferHandler(offer -> {
 					handlerCalls.incrementAndGet();
 					enteredHandler.countDown();
 					try {
@@ -1050,7 +1050,7 @@ class DataChannelIntegrationTest {
 					} catch (InterruptedException e) {
 						Thread.currentThread().interrupt();
 					}
-					return new DataChannelListener() {};
+					offer.accept(new DataChannelListener() {});
 				})
 				.build()) {
 
@@ -1068,7 +1068,7 @@ class DataChannelIntegrationTest {
 			CompletableFuture<Void> t1 = CompletableFuture.runAsync(() -> bobSink.accept(alice.getId(), offer));
 			assertTrue(enteredHandler.await(5, TimeUnit.SECONDS));
 
-			// Second concurrent delivery of the exact same OFFER while t1 is still inside incomingHandler.
+			// Second concurrent delivery of the exact same OFFER while t1 is still inside incomingOfferHandler.
 			CompletableFuture<Void> t2 = CompletableFuture.runAsync(() -> bobSink.accept(alice.getId(), offer));
 			t2.get(5, TimeUnit.SECONDS);
 
@@ -1077,7 +1077,7 @@ class DataChannelIntegrationTest {
 			awaitManagerContext(bobMgr);
 
 			assertEquals(1, handlerCalls.get(),
-					"Concurrent duplicate OFFERs for the same session must invoke incomingHandler only once");
+					"Concurrent duplicate OFFERs for the same session must invoke incomingOfferHandler only once");
 			assertEquals(1, bobMgr.getActiveChannels().size(),
 					"Exactly one DataChannel must be admitted for duplicate OFFER deliveries");
 
@@ -1106,7 +1106,7 @@ class DataChannelIntegrationTest {
 					.userId(bob.getId())
 					.deviceIdentity(bob)
 					.config(loopbackConfig())
-					.incomingHandler((from, offer) -> new DataChannelListener() {
+					.incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {
 						@Override
 						public void onStream(DataChannel channel, DataStream stream) {
 							if (!bobStream.isDone()) {
@@ -1125,7 +1125,7 @@ class DataChannelIntegrationTest {
 										});
 							}
 						}
-					})
+					}))
 					.build()) {
 
 			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
@@ -1245,7 +1245,7 @@ class DataChannelIntegrationTest {
 						.userId(bob.getId())
 						.deviceIdentity(bob)
 						.config(noKeepaliveConfig)
-						.incomingHandler((from, offer) -> new DataChannelListener() {
+						.incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {
 							@Override
 							public void onStream(DataChannel channel, DataStream stream) {
 								int idx = streamIndex.getAndIncrement();
@@ -1264,7 +1264,7 @@ class DataChannelIntegrationTest {
 											});
 								}
 							}
-						})
+						}))
 						.build()) {
 			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
 			DataStream tx = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
@@ -1335,14 +1335,14 @@ class DataChannelIntegrationTest {
 					.userId(bob.getId())
 					.deviceIdentity(bob)
 					.config(tightConfig)
-					.incomingHandler((from, offer) -> new DataChannelListener() {
+					.incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {
 						@Override
 						public void onStream(DataChannel channel, DataStream stream) {
 							stream.pause();
 							bobChFut.complete(channel);
 							bobStreamFut.complete(stream);
 						}
-					})
+					}))
 					.build()) {
 
 			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
@@ -1437,7 +1437,7 @@ class DataChannelIntegrationTest {
 					.userId(bob.getId())
 					.deviceIdentity(bob)
 					.config(tightConfig)
-					.incomingHandler((from, offer) -> new DataChannelListener() {
+					.incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {
 						@Override
 						public void onStream(DataChannel channel, DataStream stream) {
 							// Pause stream until the upstream NetSocket connects, then pipe both directions.
@@ -1469,7 +1469,7 @@ class DataChannelIntegrationTest {
 								stream.resume();
 							});
 						}
-					})
+					}))
 					.build()) {
 
 			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
@@ -1566,11 +1566,11 @@ class DataChannelIntegrationTest {
 					.userId(bob.getId())
 					.deviceIdentity(bob)
 					.config(loopbackConfig())
-					.incomingHandler((from, offer) -> {
+					.incomingOfferHandler(offer -> {
 						// Destroy Alice's identity key before open1 finishes so open2 throws synchronously
 						// inside ChannelCertificate.generate() when the queue advances.
 						alice.destroy();
-						return new DataChannelListener() {};
+						offer.accept(new DataChannelListener() {});
 					})
 					.build()) {
 
@@ -1609,16 +1609,16 @@ class DataChannelIntegrationTest {
 				.userId(alice.getId())
 				.deviceIdentity(alice)
 				.config(loopbackConfig())
-				.incomingHandler((from, offer) -> {
+				.incomingOfferHandler(offer -> {
 					aliceIncomingCount.incrementAndGet();
-					return new DataChannelListener() {};
+					offer.accept(new DataChannelListener() {});
 				})
 				.build();
 			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
 					.userId(bob.getId())
 					.deviceIdentity(bob)
 					.config(loopbackConfig())
-					.incomingHandler((from, offer) -> {
+					.incomingOfferHandler(offer -> {
 						// Immediately call openChannel(alice.getId()) while Bob's inbound answerer handshake is pending.
 						bobMgrRef.get().openChannel(alice.getId(), new DataChannelListener() {})
 								.whenComplete((ch, err) -> {
@@ -1628,7 +1628,7 @@ class DataChannelIntegrationTest {
 										bobOutboundFuture.complete(ch);
 									}
 								});
-						return new DataChannelListener() {};
+						offer.accept(new DataChannelListener() {});
 					})
 					.build()) {
 			bobMgrRef.set(bobMgr);
@@ -1789,14 +1789,14 @@ class DataChannelIntegrationTest {
 						.userId(bob.getId())
 						.deviceIdentity(bob)
 						.config(loopbackConfig())
-						.incomingHandler((from, offer) -> new DataChannelListener() {
+						.incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {
 							@Override
 							public void onStateChanged(DataChannel channel, @NonNull ChannelState state) {
 								if (state == ChannelState.CONNECTED) {
 									bobConnectedCount.incrementAndGet();
 								}
 							}
-						})
+						}))
 						.build()) {
 
 				CompletableFuture<DataChannel> ch1Fut = aliceMgr1.openChannel(bob.getId(), new DataChannelListener() {});
@@ -1824,7 +1824,7 @@ class DataChannelIntegrationTest {
 		CryptoIdentity alice = new CryptoIdentity();
 		CryptoIdentity bob = new CryptoIdentity();
 
-		// 1. CLOSE arriving while a promoted queued offer is inside incomingHandler cancels it and releases reservation.
+		// 1. CLOSE arriving while a promoted queued offer is inside incomingOfferHandler cancels it and releases reservation.
 		List<BiConsumer<Id, SignalMessage>> bobSinks = new CopyOnWriteArrayList<>();
 		CountDownLatch bobSentOutboundOffer = new CountDownLatch(1);
 		SignalingChannel manualSig = new SignalingChannel() {
@@ -1857,21 +1857,22 @@ class DataChannelIntegrationTest {
 				.userId(bob.getId())
 				.deviceIdentity(bob)
 				.config(loopbackConfig())
-				.incomingHandler((from, offer) -> {
+				.incomingOfferHandler(offer -> {
 					if (Objects.equals(sid2, offer.getSessionId())) {
 						// Deliver CLOSE(sid2) re-entrantly and queue an outbound open while offer2 is admitting.
 						bobSinks.get(0).accept(alice.getId(),
 								SignalMessage.builder(SignalType.CLOSE, sid2).reasonCode(0).build());
 						bobOutboundRef.set(bobMgrRef.get().openChannel(alice.getId(), new DataChannelListener() {}));
 						offer2InHandler.countDown();
-						return new DataChannelListener() {
+						offer.accept(new DataChannelListener() {
 							@Override
 							public void onClosed(DataChannel channel, Throwable cause) {
 								offer2ClosedCallbacks.incrementAndGet();
 							}
-						};
+						});
+						return;
 					}
-					return new DataChannelListener() {};
+					offer.accept(new DataChannelListener() {});
 				})
 				.build()) {
 			bobMgrRef.set(bobMgr);
@@ -1935,7 +1936,7 @@ class DataChannelIntegrationTest {
 				.userId(bob.getId())
 				.deviceIdentity(bob)
 				.config(loopbackConfig())
-				.incomingHandler((from, offer) -> null)
+				.incomingOfferHandler(offer -> offer.reject(1))
 				.build()) {
 			String sid3 = StringUtils.random(16);
 			SignalMessage offer3 = SignalMessage.builder(SignalType.OFFER, sid3)
@@ -1988,11 +1989,11 @@ class DataChannelIntegrationTest {
 				.userId(bob.getId())
 				.deviceIdentity(bob)
 				.config(loopbackConfig())
-				.incomingHandler((from, offer) -> {
+				.incomingOfferHandler(offer -> {
 					if (Objects.equals(sid2, offer.getSessionId())) {
-						promotedOffer2.complete(offer);
+						promotedOffer2.complete(offer.getSignalMessage());
 					}
-					return new DataChannelListener() {};
+					offer.accept(new DataChannelListener() {});
 				})
 				.build()) {
 			BiConsumer<Id, SignalMessage> sink = bobSinks.get(0);
@@ -2059,11 +2060,11 @@ class DataChannelIntegrationTest {
 					.userId(bob.getId())
 					.deviceIdentity(bob)
 					.config(loopbackConfig())
-					.incomingHandler((from, offer) -> {
+					.incomingOfferHandler(offer -> {
 						if (Objects.equals(sidB, offer.getSessionId())) {
 							sawB.complete(true);
 						}
-						return new DataChannelListener() {};
+						offer.accept(new DataChannelListener() {});
 					})
 					.build()) {
 				BiConsumer<Id, SignalMessage> sink = raceSinks.get(0);
@@ -2123,11 +2124,11 @@ class DataChannelIntegrationTest {
 					.userId(bob.getId())
 					.deviceIdentity(bob)
 					.config(loopbackConfig())
-					.incomingHandler((from, offer) -> {
+					.incomingOfferHandler(offer -> {
 						if (Objects.equals(sidB, offer.getSessionId())) {
-							admittedB.complete(offer);
+							admittedB.complete(offer.getSignalMessage());
 						}
-						return new DataChannelListener() {};
+						offer.accept(new DataChannelListener() {});
 					})
 					.build()) {
 				BiConsumer<Id, SignalMessage> sink = raceSinks.get(0);
@@ -2245,12 +2246,12 @@ class DataChannelIntegrationTest {
 						.userId(bob.getId())
 						.deviceIdentity(bob)
 						.config(bobCfg)
-						.incomingHandler((from, offer) -> new DataChannelListener() {
+						.incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {
 							@Override
 							public void onStream(DataChannel channel, DataStream stream) {
 								stream.pipeTo(stream);
 							}
-						})
+						}))
 						.build()) {
 
 				DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {})
