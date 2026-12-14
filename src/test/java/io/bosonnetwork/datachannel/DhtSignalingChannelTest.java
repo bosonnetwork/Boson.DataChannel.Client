@@ -822,6 +822,68 @@ class DhtSignalingChannelTest {
 		}
 	}
 
+	@Test
+	void publishesRejectionCloseForSecondSessionWhileFirstAnswerIsActive() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		FakeDhtNode dht = new FakeDhtNode(vertx);
+
+		var bobToAliceSlot = new CryptoIdentity(
+				DhtSignalingChannel.deriveSlotKeyPair(bob, alice.getId(), bob.getId(), alice.getId()));
+		String session1 = StringUtils.random(16);
+		String session2 = StringUtils.random(16);
+		String session3 = StringUtils.random(16);
+		byte[] fp = fillBytes(32, 77);
+
+		try (DhtSignalingChannel ch = new DhtSignalingChannel(
+				vertx, dht.asNode(), bob, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 11L)) {
+			// 1. Bob answers session1; channel stays established so ANSWER(session1) remains in baseSessionMessage.
+			SignalMessage answer1 = SignalMessage.builder(SignalType.ANSWER, session1)
+					.iceCredentials("ufragAns1", "passwordAns1111111111111")
+					.certFingerprint(fp)
+					.build();
+			ch.send(alice.getId(), answer1).get(5, TimeUnit.SECONDS);
+			int storesAfterAnswer1 = dht.storeCalls.get();
+
+			// 2. Alice opens a second session (session2) and Bob rejects it with CLOSE(reasonCode=2).
+			//    Rejection CLOSE must be published instead of dropped behind session1's ANSWER.
+			SignalMessage reject2 = SignalMessage.builder(SignalType.CLOSE, session2)
+					.reasonCode(2)
+					.build();
+			ch.send(alice.getId(), reject2).get(5, TimeUnit.SECONDS);
+			assertEquals(storesAfterAnswer1 + 1, dht.storeCalls.get(),
+					"Rejection CLOSE for a new session must be published to DHT");
+
+			Value storedReject = dht.stored.get(bobToAliceSlot.getId());
+			assertNotNull(storedReject);
+			SignalMessage decodedReject = SignalCodec.decode(storedReject.decryptData(alice));
+			assertEquals(SignalType.CLOSE, decodedReject.getType());
+			assertEquals(session2, decodedReject.getSessionId());
+			assertEquals(2, decodedReject.getReasonCode());
+
+			// 3. A subsequent late CLOSE for the retired session1 (even with a non-zero reasonCode)
+			//    must be dropped so it does not overwrite session2's rejection or a later OFFER.
+			int storesAfterReject2 = dht.storeCalls.get();
+			ch.send(alice.getId(), SignalMessage.builder(SignalType.CLOSE, session1).reasonCode(9).build())
+					.get(5, TimeUnit.SECONDS);
+			assertEquals(storesAfterReject2, dht.storeCalls.get(),
+					"Late CLOSE for retired session1 must not overwrite newer slot value");
+
+			SignalMessage offer3 = SignalMessage.builder(SignalType.OFFER, session3)
+					.iceCredentials("ufragOff3", "passwordOff3333333333333")
+					.certFingerprint(fp)
+					.tieBreaker(33L)
+					.build();
+			ch.send(alice.getId(), offer3).get(5, TimeUnit.SECONDS);
+			int storesAfterOffer3 = dht.storeCalls.get();
+
+			ch.send(alice.getId(), SignalMessage.builder(SignalType.CLOSE, session1).reasonCode(0).build())
+					.get(5, TimeUnit.SECONDS);
+			assertEquals(storesAfterOffer3, dht.storeCalls.get(),
+					"Late CLOSE for retired session1 must not clobber active OFFER(session3)");
+		}
+	}
+
 	private static Value encryptedValue(CryptoIdentity slotIdentity, Id recipient, int seq, SignalMessage msg)
 			throws ChannelException {
 		return Value.encryptedBuilder()

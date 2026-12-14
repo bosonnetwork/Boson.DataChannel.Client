@@ -28,9 +28,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -46,6 +49,7 @@ import org.slf4j.LoggerFactory;
 import io.bosonnetwork.Id;
 import io.bosonnetwork.crypto.CryptoIdentity;
 import io.bosonnetwork.crypto.Signature;
+import io.bosonnetwork.utils.MonotonicClock;
 import io.bosonnetwork.vertx.ContextualFuture;
 import io.bosonnetwork.vertx.VertxContext;
 
@@ -57,6 +61,8 @@ public final class DataChannelManager implements AutoCloseable {
 	private static final Logger log = LoggerFactory.getLogger(DataChannelManager.class);
 	private static final SecureRandom RANDOM = new SecureRandom();
 	private static final AtomicLong LAST_SESSION_ID_MILLIS = new AtomicLong();
+	private static final int MAX_TERMINAL_INBOUND_SESSIONS = 1024;
+	private static final long MIN_TERMINAL_SESSION_RETENTION_MS = 60_000L;
 
 	private final VertxContext context;
 	private final Id userId;
@@ -66,12 +72,15 @@ public final class DataChannelManager implements AutoCloseable {
 	private final boolean ownedIceServerProvider;
 	private final DataChannelConfig config;
 	private final @Nullable Consumer<IncomingOffer> incomingOfferHandler;
+	private final long terminalSessionRetentionMillis;
 
 	// channelsBySession uses ConcurrentHashMap so getActiveChannels() can snapshot safely from any thread.
-	// All mutations to channelsBySession, admittingOffers, and negotiationsByPeer run exclusively on context.
+	// All mutations to channelsBySession, admittingOffers, negotiationsByPeer, and terminalInboundSessions
+	// run exclusively on context.
 	private final Map<String, DataChannel> channelsBySession = new ConcurrentHashMap<>();
 	private final Map<String, AdmittingOffer> admittingOffers = new HashMap<>();
 	private final Map<Id, PeerNegotiationState> negotiationsByPeer = new HashMap<>();
+	private final LinkedHashMap<TerminalSessionKey, Long> terminalInboundSessions = new LinkedHashMap<>();
 	private final AutoCloseable signalingSubscription;
 	private volatile boolean closed;
 
@@ -83,6 +92,8 @@ public final class DataChannelManager implements AutoCloseable {
 		this.signaling = builder.signaling;
 		this.config = builder.config;
 		this.incomingOfferHandler = builder.incomingOfferHandler;
+		this.terminalSessionRetentionMillis = Math.max(
+				this.config.getMaxOfferAge().toMillis(), MIN_TERMINAL_SESSION_RETENTION_MS);
 
 		// Create an owned ICE server provider after initializing the context if no provider was supplied
 		// and the ICE service is configured.
@@ -214,10 +225,21 @@ public final class DataChannelManager implements AutoCloseable {
 
 		Promise<DataChannel> promise = context.promise();
 		PendingOutbound pending = new PendingOutbound(remotePeerId, channelConfig, appDataCopy, listener, promise);
+		CompletableFuture<DataChannel> future = ContextualFuture.ofCaller(promise);
+		future.whenComplete((ch, err) -> {
+			if (err != null) {
+				cancelPendingOutbound(pending);
+			}
+		});
 
 		runOnContext(() -> {
-			if (closed) {
-				promise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
+			if (closed || pending.cancelled) {
+				if (!pending.claimed) {
+					pending.claimed = true;
+					pending.result.tryFail(pending.cancelled
+							? new CancellationException("openChannel cancelled")
+							: new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
+				}
 				return;
 			}
 			PeerNegotiationState state = negotiationsByPeer.computeIfAbsent(
@@ -228,7 +250,29 @@ public final class DataChannelManager implements AutoCloseable {
 				driveOutboundNegotiation(remotePeerId, pending);
 			}
 		});
-		return ContextualFuture.ofCaller(promise);
+		return future;
+	}
+
+	private void cancelPendingOutbound(PendingOutbound pending) {
+		runOnContext(() -> {
+			if (pending.cancelled) {
+				return;
+			}
+			pending.cancelled = true;
+			DataChannel ch = pending.channel;
+			if (!pending.claimed) {
+				pending.claimed = true;
+				pending.result.tryFail(new CancellationException("openChannel cancelled"));
+				if (ch != null && !ch.isClosed()) {
+					ch.close(0L, "open cancelled");
+				}
+				finishPendingOutbound(pending);
+				return;
+			}
+			if (ch != null && !ch.isClosed()) {
+				ch.close(0L, "open cancelled");
+			}
+		});
 	}
 
 	private void driveOutboundNegotiation(Id remotePeerId, PendingOutbound first) {
@@ -276,10 +320,12 @@ public final class DataChannelManager implements AutoCloseable {
 	}
 
 	private boolean startSingleOutbound(PendingOutbound pending) {
-		if (closed) {
+		if (closed || pending.cancelled) {
 			if (!pending.claimed) {
 				pending.claimed = true;
-				pending.result.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
+				pending.result.tryFail(pending.cancelled
+						? new CancellationException("openChannel cancelled")
+						: new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
 			}
 			return false;
 		}
@@ -426,6 +472,10 @@ public final class DataChannelManager implements AutoCloseable {
 			log.debug("Ignoring stale incoming OFFER from {} (createdAt={})", fromPeerId, offer.getCreatedAt());
 			return;
 		}
+		if (isTerminalInboundSession(fromPeerId, sessionId)) {
+			log.debug("Ignoring refreshed OFFER from {} for terminated session {}", fromPeerId, sessionId);
+			return;
+		}
 
 		AdmittingOffer existingAdmitting = admittingOffers.get(sessionId);
 		if (existingAdmitting != null) {
@@ -474,6 +524,7 @@ public final class DataChannelManager implements AutoCloseable {
 					answerer = acceptOfferWithListener(fromPeerId, sessionId, offer,
 							outbound.config, null, outbound.listener);
 				} catch (ChannelException | RuntimeException e) {
+					rememberTerminalInboundSession(fromPeerId, sessionId);
 					try {
 						outbound.result.tryFail(e);
 					} finally {
@@ -489,6 +540,7 @@ public final class DataChannelManager implements AutoCloseable {
 					}
 					return;
 				}
+				outbound.channel = answerer;
 				answerer.readyFuture().onComplete(ar -> runOnContext(() -> {
 					try {
 						if (ar.failed()) {
@@ -597,7 +649,12 @@ public final class DataChannelManager implements AutoCloseable {
 				context.vertx(), deviceIdentity, fromPeerId, offer.getSessionId(),
 				false, 0L, channelConfig, answerAppData,
 				signaling, iceServerProvider, listener,
-				ch -> runOnContext(() -> channelsBySession.remove(sessionId, ch)));
+				ch -> runOnContext(() -> {
+					channelsBySession.remove(sessionId, ch);
+					if (!closed) {
+						rememberTerminalInboundSession(fromPeerId, sessionId);
+					}
+				}));
 		DataChannel existing = channelsBySession.putIfAbsent(sessionId, answerer);
 		if (existing != null) {
 			answerer.disposeUnusedSilently();
@@ -645,6 +702,7 @@ public final class DataChannelManager implements AutoCloseable {
 		}
 		if (incomingOfferHandler == null) {
 			log.debug("Rejecting incoming OFFER from {}: no incoming channel handler configured", fromPeerId);
+			rememberTerminalInboundSession(fromPeerId, sessionId);
 			finishAdmittingOffer(fromPeerId, sessionId, admitting);
 			sendRejectionClose(fromPeerId, offer.getSessionId(), 1);
 			return false;
@@ -705,6 +763,7 @@ public final class DataChannelManager implements AutoCloseable {
 					incomingOffer.offer, channelConfig, answerAppData, listener);
 		} catch (ChannelException | RuntimeException e) {
 			log.warn("Failed to start answerer channel for peer {}", incomingOffer.remotePeerId, e);
+			rememberTerminalInboundSession(incomingOffer.remotePeerId, incomingOffer.sessionId);
 			finishAdmittingOffer(incomingOffer.remotePeerId, incomingOffer.sessionId, incomingOffer.admitting);
 			promise.tryFail(e);
 			if (!incomingOffer.inCallback) {
@@ -744,6 +803,7 @@ public final class DataChannelManager implements AutoCloseable {
 		}
 		incomingOffer.state = IncomingOffer.State.REJECTED;
 		cancelAdmissionTimer(incomingOffer);
+		rememberTerminalInboundSession(incomingOffer.remotePeerId, incomingOffer.sessionId);
 		finishAdmittingOffer(incomingOffer.remotePeerId, incomingOffer.sessionId, incomingOffer.admitting);
 		sendRejectionClose(incomingOffer.remotePeerId, incomingOffer.offer.getSessionId(), reasonCode);
 		if (!incomingOffer.inCallback && !closed) {
@@ -758,6 +818,9 @@ public final class DataChannelManager implements AutoCloseable {
 		incomingOffer.state = IncomingOffer.State.CANCELLED;
 		cancelAdmissionTimer(incomingOffer);
 		incomingOffer.admitting.closed = true;
+		if (!closed) {
+			rememberTerminalInboundSession(incomingOffer.remotePeerId, incomingOffer.sessionId);
+		}
 		finishAdmittingOffer(incomingOffer.remotePeerId, incomingOffer.sessionId, incomingOffer.admitting);
 		if (sendClose) {
 			sendRejectionClose(incomingOffer.remotePeerId, incomingOffer.offer.getSessionId(), reasonCode);
@@ -936,6 +999,7 @@ public final class DataChannelManager implements AutoCloseable {
 			if (queued.sessionId.equals(sessionId)) {
 				if (msg.getType() == SignalType.CLOSE) {
 					state.inboundQueue.remove(queued);
+					rememberTerminalInboundSession(fromPeerId, sessionId);
 					if (!state.inboundActive && !state.outboundActive
 							&& state.inboundQueue.isEmpty() && state.outboundQueue.isEmpty()) {
 						negotiationsByPeer.remove(fromPeerId);
@@ -1051,6 +1115,7 @@ public final class DataChannelManager implements AutoCloseable {
 				}
 			}
 			negotiationsByPeer.clear();
+			terminalInboundSessions.clear();
 			for (PendingOutbound pending : queuedOutbounds) {
 				pending.result.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED, "DataChannelManager is closed"));
 			}
@@ -1122,6 +1187,67 @@ public final class DataChannelManager implements AutoCloseable {
 		return context.promise();
 	}
 
+	private void rememberTerminalInboundSession(Id peerId, String sessionId) {
+		long now = MonotonicClock.elapsedMillis();
+		pruneExpiredTerminalSessions(now);
+		TerminalSessionKey key = new TerminalSessionKey(peerId, sessionId);
+		terminalInboundSessions.remove(key);
+		terminalInboundSessions.put(key, now + terminalSessionRetentionMillis);
+		if (terminalInboundSessions.size() > MAX_TERMINAL_INBOUND_SESSIONS) {
+			Iterator<Map.Entry<TerminalSessionKey, Long>> it = terminalInboundSessions.entrySet().iterator();
+			if (it.hasNext()) {
+				it.next();
+				it.remove();
+			}
+		}
+	}
+
+	private boolean isTerminalInboundSession(Id peerId, String sessionId) {
+		long now = MonotonicClock.elapsedMillis();
+		pruneExpiredTerminalSessions(now);
+		Long expiresAt = terminalInboundSessions.get(new TerminalSessionKey(peerId, sessionId));
+		return expiresAt != null && expiresAt > now;
+	}
+
+	private void pruneExpiredTerminalSessions(long nowMillis) {
+		Iterator<Map.Entry<TerminalSessionKey, Long>> it = terminalInboundSessions.entrySet().iterator();
+		while (it.hasNext()) {
+			Map.Entry<TerminalSessionKey, Long> entry = it.next();
+			if (entry.getValue() <= nowMillis) {
+				it.remove();
+			} else {
+				break;
+			}
+		}
+	}
+
+	@SuppressWarnings("ClassCanBeRecord")
+	private static final class TerminalSessionKey {
+		final Id peerId;
+		final String sessionId;
+
+		TerminalSessionKey(Id peerId, String sessionId) {
+			this.peerId = peerId;
+			this.sessionId = sessionId;
+		}
+
+		@Override
+		public boolean equals(Object o) {
+			if (this == o) {
+				return true;
+			}
+			if (!(o instanceof TerminalSessionKey other)) {
+				return false;
+			}
+			return peerId.equals(other.peerId) && sessionId.equals(other.sessionId);
+		}
+
+		@Override
+		public int hashCode() {
+			return Objects.hash(peerId, sessionId);
+		}
+	}
+
 	private static final class PendingOutbound {
 		final Id remotePeerId;
 		final DataChannelConfig config;
@@ -1131,6 +1257,7 @@ public final class DataChannelManager implements AutoCloseable {
 		@Nullable DataChannel channel;
 		boolean remoteResponded;
 		boolean claimed;
+		boolean cancelled;
 
 		PendingOutbound(Id remotePeerId, DataChannelConfig config, byte @Nullable [] appData,
 				DataChannelListener listener, Promise<DataChannel> result) {

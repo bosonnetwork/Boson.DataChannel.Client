@@ -27,6 +27,7 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -536,6 +537,8 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 	}
 
 	private final class OutboundSlot {
+		private static final int MAX_RETIRED_SESSIONS = 128;
+
 		private final Id remotePeerId;
 		private final Identity identity;
 		private final Promise<Void> seedPromise = context.promise();
@@ -544,6 +547,7 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 		private @Nullable SignalMessage baseSessionMessage;
 		private final Set<SignalCandidate> accumulatedCandidates = new LinkedHashSet<>();
 		private boolean endOfCandidates;
+		private final Set<String> retiredSessions = new LinkedHashSet<>();
 
 		OutboundSlot(Id remotePeerId, Identity identity) {
 			this.remotePeerId = remotePeerId;
@@ -579,22 +583,47 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 			}
 		}
 
+		private void rememberRetiredSession(String sessionId) {
+			retiredSessions.remove(sessionId);
+			retiredSessions.add(sessionId);
+			if (retiredSessions.size() > MAX_RETIRED_SESSIONS) {
+				Iterator<String> it = retiredSessions.iterator();
+				if (it.hasNext()) {
+					it.next();
+					it.remove();
+				}
+			}
+		}
+
 		private boolean unacceptable(SignalMessage incoming) {
 			return baseSessionMessage != null && !Objects.equals(baseSessionMessage.getSessionId(), incoming.getSessionId());
 		}
 
 		private @Nullable SignalMessage mergeForSnapshot(SignalMessage incoming) {
+			String incomingSessionId = incoming.getSessionId();
 			if (incoming.getType() == SignalType.CLOSE) {
-				if (unacceptable(incoming)) {
-					// Do not let a late CLOSE for an older session clobber a newer active session's slot.
+				if (retiredSessions.contains(incomingSessionId)) {
+					// Do not let a late CLOSE for a previously superseded or closed session clobber
+					// the slot's newer OFFER, ANSWER, or rejection CLOSE.
 					return null;
 				}
+				if (baseSessionMessage != null && !Objects.equals(baseSessionMessage.getSessionId(), incomingSessionId)) {
+					// Pre-connect rejection CLOSE for a distinct incoming offer while an older
+					// session's OFFER/ANSWER still sits in baseSessionMessage: retire the old base
+					// session so its eventual late CLOSE cannot overwrite newer slot values.
+					rememberRetiredSession(baseSessionMessage.getSessionId());
+				}
+				rememberRetiredSession(incomingSessionId);
 				baseSessionMessage = null;
 				accumulatedCandidates.clear();
 				endOfCandidates = false;
 				return incoming;
 			}
 			if (incoming.getType() == SignalType.OFFER || incoming.getType() == SignalType.ANSWER) {
+				if (baseSessionMessage != null && !Objects.equals(baseSessionMessage.getSessionId(), incomingSessionId)) {
+					rememberRetiredSession(baseSessionMessage.getSessionId());
+				}
+				retiredSessions.remove(incomingSessionId);
 				baseSessionMessage = incoming;
 				accumulatedCandidates.clear();
 				accumulatedCandidates.addAll(incoming.getCandidates());
@@ -603,8 +632,8 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 			}
 
 			// CANDIDATES update: coalesce with active OFFER/ANSWER snapshot so overwrite keeps credentials+candidates.
-			if (unacceptable(incoming)) {
-				// Ignore late trickle candidates belonging to a superseded session.
+			if (unacceptable(incoming) || retiredSessions.contains(incomingSessionId)) {
+				// Ignore late trickle candidates belonging to a superseded or closed session.
 				return null;
 			}
 			if (baseSessionMessage != null) {
