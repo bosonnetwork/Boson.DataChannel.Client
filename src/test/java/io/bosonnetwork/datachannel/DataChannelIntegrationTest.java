@@ -1666,7 +1666,7 @@ class DataChannelIntegrationTest {
 		AtomicInteger spuriousCallbacks = new AtomicInteger();
 		String dummySid = StringUtils.random(16);
 		DataChannel unused = new DataChannel(
-				vertx, alice, bob.getId(), dummySid, true, 1L, loopbackConfig(),
+				vertx, alice, bob.getId(), dummySid, true, 1L, loopbackConfig(), null,
 				new SignalingChannel() {
 					@Override
 					public CompletableFuture<Void> send(Id remotePeerId, SignalMessage message) {

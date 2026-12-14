@@ -22,6 +22,7 @@
 
 package io.bosonnetwork.datachannel;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -50,6 +51,12 @@ public final class SignalMessage {
 	/** Fixed SHA-256 certificate fingerprint length in bytes. */
 	public static final int FINGERPRINT_BYTES = 32;
 
+	/** Maximum UTF-8 byte length of a QUIC ALPN protocol identifier (RFC 7301). */
+	public static final int MAX_ALPN_BYTES = 255;
+
+	/** Maximum length in bytes of optional opaque application data carried on OFFER/ANSWER. */
+	public static final int MAX_APP_DATA_BYTES = 256;
+
 	/** Default QUIC ALPN protocol identifier for Boson DataChannel. */
 	public static final String DEFAULT_ALPN = "boson-dc/1";
 
@@ -65,6 +72,7 @@ public final class SignalMessage {
 	private final long tieBreaker;
 	private final int reasonCode;
 	private final long createdAt;
+	private final byte @Nullable [] appData;
 
 	private SignalMessage(Builder builder) {
 		this.version = builder.version;
@@ -79,6 +87,7 @@ public final class SignalMessage {
 		this.tieBreaker = builder.tieBreaker;
 		this.reasonCode = builder.reasonCode;
 		this.createdAt = builder.createdAt;
+		this.appData = builder.appData != null ? builder.appData.clone() : null;
 	}
 
 	/**
@@ -152,6 +161,34 @@ public final class SignalMessage {
 		return createdAt;
 	}
 
+	/**
+	 * @return defensive copy of optional opaque application data (OFFER/ANSWER), or {@code null} if omitted
+	 */
+	public byte @Nullable [] getAppData() {
+		return appData != null ? appData.clone() : null;
+	}
+
+	/**
+	 * Creates a new {@link Builder} initialized with all fields from this message.
+	 *
+	 * @return a pre-populated builder
+	 */
+	public Builder toBuilder() {
+		Builder builder = new Builder(type, sessionId);
+		builder.version = this.version;
+		builder.iceUfrag = this.iceUfrag;
+		builder.icePassword = this.icePassword;
+		builder.certFingerprint = this.certFingerprint != null ? this.certFingerprint.clone() : null;
+		builder.candidates.addAll(this.candidates);
+		builder.endOfCandidates = this.endOfCandidates;
+		builder.alpn = this.alpn;
+		builder.tieBreaker = this.tieBreaker;
+		builder.reasonCode = this.reasonCode;
+		builder.createdAt = this.createdAt;
+		builder.appData = this.appData != null ? this.appData.clone() : null;
+		return builder;
+	}
+
 	@Override
 	public boolean equals(Object other) {
 		if (this == other)
@@ -169,7 +206,8 @@ public final class SignalMessage {
 					&& Objects.equals(alpn, that.alpn)
 					&& tieBreaker == that.tieBreaker
 					&& reasonCode == that.reasonCode
-					&& createdAt == that.createdAt;
+					&& createdAt == that.createdAt
+					&& Arrays.equals(appData, that.appData);
 
 		return false;
 	}
@@ -179,6 +217,7 @@ public final class SignalMessage {
 		int result = Objects.hash(version, type, sessionId, iceUfrag, icePassword, candidates,
 				endOfCandidates, alpn, tieBreaker, reasonCode, createdAt);
 		result = 31 * result + Arrays.hashCode(certFingerprint);
+		result = 31 * result + Arrays.hashCode(appData);
 		return result;
 	}
 
@@ -202,6 +241,7 @@ public final class SignalMessage {
 		private long tieBreaker;
 		private int reasonCode;
 		private long createdAt;
+		private byte @Nullable [] appData;
 
 		private Builder(SignalType type, String sessionId) {
 			this.type = Objects.requireNonNull(type, "type");
@@ -285,6 +325,16 @@ public final class SignalMessage {
 		}
 
 		/**
+		 * Removes all currently accumulated ICE candidates from this builder.
+		 *
+		 * @return this builder
+		 */
+		public Builder clearCandidates() {
+			this.candidates.clear();
+			return this;
+		}
+
+		/**
 		 * Marks whether candidate gathering has finished.
 		 *
 		 * @param endOfCandidates {@code true} when no more candidates will follow
@@ -298,12 +348,16 @@ public final class SignalMessage {
 		/**
 		 * Sets the QUIC ALPN protocol string.
 		 *
-		 * @param alpn non-empty ALPN protocol string
+		 * @param alpn non-empty ALPN protocol string (at most {@value SignalMessage#MAX_ALPN_BYTES} UTF-8 bytes)
 		 * @return this builder
 		 */
 		public Builder alpn(@Nullable String alpn) {
-			if (alpn != null && alpn.isEmpty()) {
-				throw new IllegalArgumentException("alpn must not be empty");
+			if (alpn != null) {
+				byte[] utf8 = alpn.getBytes(StandardCharsets.UTF_8);
+				if (utf8.length == 0 || utf8.length > MAX_ALPN_BYTES) {
+					throw new IllegalArgumentException(
+							"alpn length must be between 1 and " + MAX_ALPN_BYTES + " UTF-8 bytes");
+				}
 			}
 			this.alpn = alpn;
 			return this;
@@ -346,6 +400,27 @@ public final class SignalMessage {
 		}
 
 		/**
+		 * Sets optional opaque application data carried in {@link SignalType#OFFER} or
+		 * {@link SignalType#ANSWER} messages (at most {@value SignalMessage#MAX_APP_DATA_BYTES} bytes).
+		 * Passing {@code null} or an empty array omits the field on the wire.
+		 *
+		 * @param appData optional application data bytes, or {@code null}
+		 * @return this builder
+		 */
+		public Builder appData(byte @Nullable [] appData) {
+			if (appData == null || appData.length == 0) {
+				this.appData = null;
+				return this;
+			}
+			if (appData.length > MAX_APP_DATA_BYTES) {
+				throw new IllegalArgumentException("appData length " + appData.length
+						+ " exceeds maximum of " + MAX_APP_DATA_BYTES + " bytes");
+			}
+			this.appData = appData.clone();
+			return this;
+		}
+
+		/**
 		 * Validates and builds the immutable {@link SignalMessage}.
 		 *
 		 * @return the built message
@@ -361,6 +436,8 @@ public final class SignalMessage {
 				if (alpn == null) {
 					alpn = DEFAULT_ALPN;
 				}
+			} else if (appData != null) {
+				throw new IllegalArgumentException(type + " does not permit appData");
 			}
 			return new SignalMessage(this);
 		}
