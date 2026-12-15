@@ -3041,6 +3041,83 @@ class DataChannelIntegrationTest {
 		}
 	}
 
+	@Test
+	void stalledCancellationCloseDoesNotHoldPeerQueueIndefinitely() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		InMemorySignalingBus bus = newBus();
+
+		SignalingChannel rawAliceSig = bus.endpoint(alice.getId());
+		AtomicReference<String> firstSessionId = new AtomicReference<>();
+		CountDownLatch stalledCloseSent = new CountDownLatch(1);
+		SignalingChannel stalledCloseSig = new SignalingChannel() {
+			@Override
+			public CompletableFuture<Void> send(Id remotePeerId, SignalMessage message) {
+				if (message.getType() == SignalType.OFFER) {
+					firstSessionId.compareAndSet(null, message.getSessionId());
+				}
+				if (message.getType() == SignalType.CLOSE
+						&& Objects.equals(firstSessionId.get(), message.getSessionId())) {
+					stalledCloseSent.countDown();
+					// Simulate a stalled signaling transport that never completes CLOSE(sid1).
+					return new CompletableFuture<>();
+				}
+				return rawAliceSig.send(remotePeerId, message);
+			}
+
+			@Override
+			public AutoCloseable onMessage(BiConsumer<Id, SignalMessage> listener) {
+				return rawAliceSig.onMessage(listener);
+			}
+		};
+
+		DataChannelConfig shortCloseWaitCfg = loopbackConfig().toBuilder()
+				.connectTimeout(Duration.ofMillis(400))
+				.build();
+		DataChannelConfig shortAdmissionCfg = loopbackConfig().toBuilder()
+				.offerAdmissionTimeout(Duration.ofMillis(200))
+				.build();
+
+		CountDownLatch firstOfferReceived = new CountDownLatch(1);
+		AtomicInteger bobOffersSeen = new AtomicInteger();
+
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, stalledCloseSig)
+				.userId(alice.getId())
+				.deviceIdentity(alice)
+				.config(loopbackConfig())
+				.build();
+			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
+					.userId(bob.getId())
+					.deviceIdentity(bob)
+					.config(shortAdmissionCfg)
+					.incomingOfferHandler(offer -> {
+						if (bobOffersSeen.incrementAndGet() == 1) {
+							// Leave offer1 pending until Bob's offerAdmissionTimeout expires.
+							firstOfferReceived.countDown();
+						} else {
+							offer.accept(new DataChannelListener() {});
+						}
+					})
+					.build()) {
+			CompletableFuture<DataChannel> open1 = aliceMgr.openChannel(
+					bob.getId(), shortCloseWaitCfg, new DataChannelListener() {});
+			assertTrue(firstOfferReceived.await(5, TimeUnit.SECONDS));
+
+			CompletableFuture<DataChannel> open2 = aliceMgr.openChannel(
+					bob.getId(), loopbackConfig(), new DataChannelListener() {});
+			assertTrue(open1.cancel(true));
+			assertTrue(stalledCloseSent.await(5, TimeUnit.SECONDS));
+
+			// Even though CLOSE(sid1) never settles, the bounded signaling-close wait must release
+			// the peer slot so open2 starts and connects cleanly.
+			DataChannel ch2 = open2.get(15, TimeUnit.SECONDS);
+			assertEquals(ChannelState.CONNECTED, ch2.getState());
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
 	// ---- Test helpers ---------------------------------------------------------------------------
 
 	private static void awaitManagerContext(DataChannelManager manager) throws InterruptedException {

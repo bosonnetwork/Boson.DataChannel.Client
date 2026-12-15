@@ -127,6 +127,7 @@ public final class DataChannel implements AutoCloseable {
 	private static final long QUIC_MAX_RECV_UDP_PAYLOAD = 1350L;
 	private static final long APP_ERROR_AUTH_FAILED = 0x1001L;
 	private static final long GRACEFUL_CLOSE_TIMEOUT_MS = 500L;
+	private static final long SIGNALING_CLOSE_TIMEOUT_MS = 5_000L;
 	private static final int MAX_EARLY_QUIC_PACKETS = 16;
 
 	// Stable virtual addresses presented to BosonQuiche so ICE candidate pair switches do not
@@ -209,6 +210,7 @@ public final class DataChannel implements AutoCloseable {
 	private long connectTimerId = -1L;
 	private long keepaliveTimerId = -1L;
 	private long closeTimerId = -1L;
+	private long signalingCloseTimerId = -1L;
 
 	private boolean silentYield;
 	private boolean iceClosing;
@@ -2037,8 +2039,20 @@ public final class DataChannel implements AutoCloseable {
 				CompletableFuture<Void> closeSend = signaling.send(remotePeerId, SignalMessage.builder(SignalType.CLOSE, sessionId)
 						.reasonCode((int) appErrorCode)
 						.build());
-				if (closeSend != null) {
-					closeSend.whenComplete((ignored, err) -> signalingClosePromise.tryComplete());
+				if (closeSend != null && !closeSend.isDone()) {
+					// Bound wait so a stalled SignalingChannel cannot hold a peer slot indefinitely.
+					long closeWaitMs = Math.max(1L,
+							Math.min(config.getConnectTimeout().toMillis(), SIGNALING_CLOSE_TIMEOUT_MS));
+					signalingCloseTimerId = context.setTimer(closeWaitMs, id -> {
+						signalingCloseTimerId = -1L;
+						log.debug("Timed out after {} ms waiting for signaling CLOSE to {}", closeWaitMs, remotePeerId);
+						signalingClosePromise.tryComplete();
+					});
+					closeSend.whenComplete((ignored, err) -> runOnContext(() -> {
+						cancelTimer(signalingCloseTimerId);
+						signalingCloseTimerId = -1L;
+						signalingClosePromise.tryComplete();
+					}));
 				} else {
 					signalingClosePromise.tryComplete();
 				}
