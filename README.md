@@ -362,6 +362,12 @@ mvn -pl clients/data-channel -am verify -Dgpg.skip=true
 
 # Include opt-in @Tag("stress") tests (4,096 concurrent streams across 64 batches):
 mvn -pl clients/data-channel -am test -Pstress -Dtest=DataChannelStressTest -Dsurefire.failIfNoSpecifiedTests=false -Dgpg.skip=true
+
+# Run all stress cases for both TCP tunnel modes:
+mvn -pl clients/data-channel -am test -Pstress -Dtest=TunnelStressTest -Dsurefire.failIfNoSpecifiedTests=false -Dgpg.skip=true
+
+# Run the tunnel connection latency and single-connection throughput measurements:
+mvn -pl clients/data-channel -am test -Pstress '-Dtest=TunnelStressTest#measureConnectionLatency+measureSingleConnectionThroughput' -Dsurefire.failIfNoSpecifiedTests=false -Dgpg.skip=true
 ```
 
 Surefire runs with `-Xcheck:jni` enabled and covers:
@@ -373,6 +379,7 @@ Surefire runs with `-Xcheck:jni` enabled and covers:
 - End-to-end QUIC-over-ICE bidirectional/unidirectional streams, 2 MiB tight-window flow-control backpressure, `NetSocket <-> DataStream` full-duplex `pipeTo` tunneling, QUIC datagrams and `DATAGRAM_TOO_LARGE`, `VERIFY_FINGERPRINT` tamper rejection, Ed25519 identity binding pass/fail, `CUBIC`/`RENO`/`BBR2` congestion control, per-channel ALPN + `appData`, async `IncomingOffer` approval/rejection/cancellation/timeout, collapsible and non-collapsible glare resolution, and live relay-only TURN-UDP data transfer + `Lifetime = 0` DELETE (`DataChannelIntegrationTest`)
 - P2P TCP tunnel CBOR `appData` validation, `TunnelPolicy` peer/endpoint matching, forward (`-L`) and reverse (`-R` with ephemeral port) multi-connection transfers, interactive async approval/rejection/cancellation, dial/bind failure isolation, and shared-manager ALPN multiplexing (`TunnelUnitTest`, `TunnelIntegrationTest`)
 - Opt-in (`-Pstress`) high-volume concurrent stream and credit-reuse stress testing (`DataChannelStressTest`)
+- Opt-in (`-Pstress`) forward and reverse TCP tunnel stress testing with SHA-256 echo verification, per-batch TCP/QUIC cleanup checks, connection latency statistics, and single-connection throughput (`TunnelStressTest`)
 
 ## License
 
