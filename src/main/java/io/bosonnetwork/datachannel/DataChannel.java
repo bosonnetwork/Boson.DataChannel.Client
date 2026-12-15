@@ -108,7 +108,6 @@ import io.bosonnetwork.quiche.Shutdown;
 import io.bosonnetwork.quiche.Stats;
 import io.bosonnetwork.quiche.StreamResult;
 import io.bosonnetwork.quiche.TlsConfig;
-import io.bosonnetwork.quiche.TransportParams;
 import io.bosonnetwork.utils.MonotonicClock;
 import io.bosonnetwork.vertx.ContextualFuture;
 import io.bosonnetwork.vertx.VertxContext;
@@ -148,7 +147,6 @@ public final class DataChannel implements AutoCloseable {
 	private static final int UDP_SO_RCVBUF_BYTES = 2 * 1024 * 1024;
 	private static final int UDP_SO_SNDBUF_BYTES = 1024 * 1024;
 	private static final int STREAM_WRITE_QUANTUM = 32 * 1024;
-	private static final long DEFAULT_STREAM_WRITE_WATERMARK = 4 * 1024L;
 
 	// Stable virtual addresses presented to BosonQuiche so ICE candidate pair switches do not
 	// destabilize QUIC's path state.
@@ -225,8 +223,6 @@ public final class DataChannel implements AutoCloseable {
 	private final Map<Long, DataStream> streams = new HashMap<>();
 	private final Set<Long> streamsWithPendingWrites = new LinkedHashSet<>();
 	private final Set<Long> readyWriteStreams = new LinkedHashSet<>();
-	private long streamWriteWatermark = DEFAULT_STREAM_WRITE_WATERMARK;
-	private long lastRemoteStoppedStreamCount;
 
 	private final Map<InetSocketAddress, DatagramChannel> udpSockets = new HashMap<>();
 	private final Map<SocketTuple, NetSocket> tcpSockets = new HashMap<>();
@@ -1797,25 +1793,6 @@ public final class DataChannel implements AutoCloseable {
 
 		quicEstablished = true;
 		cachedMaxDatagramSize = conn.dgramMaxWritableLen();
-		TransportParams peerParams = conn.peerTransportParams();
-		if (peerParams != null) {
-			long minPeerWindow = Long.MAX_VALUE;
-			if (peerParams.peerInitialMaxData > 0L) {
-				minPeerWindow = Math.min(minPeerWindow, peerParams.peerInitialMaxData);
-			}
-			if (peerParams.peerInitialMaxStreamDataBidiLocal > 0L) {
-				minPeerWindow = Math.min(minPeerWindow, peerParams.peerInitialMaxStreamDataBidiLocal);
-			}
-			if (peerParams.peerInitialMaxStreamDataBidiRemote > 0L) {
-				minPeerWindow = Math.min(minPeerWindow, peerParams.peerInitialMaxStreamDataBidiRemote);
-			}
-			if (peerParams.peerInitialMaxStreamDataUni > 0L) {
-				minPeerWindow = Math.min(minPeerWindow, peerParams.peerInitialMaxStreamDataUni);
-			}
-			if (minPeerWindow < Long.MAX_VALUE) {
-				streamWriteWatermark = Math.max(1L, Math.min(DEFAULT_STREAM_WRITE_WATERMARK, minPeerWindow / 4L));
-			}
-		}
 		byte[] proto = conn.applicationProto();
 		if (proto.length > 0) {
 			negotiatedAlpn = new String(proto, StandardCharsets.UTF_8);
@@ -1958,13 +1935,23 @@ public final class DataChannel implements AutoCloseable {
 			}
 		}
 		if (streamsWithPendingWrites.size() > readyWriteStreams.size()) {
-			Stats stats = conn.stats();
-			if (stats.stoppedStreamCountRemote != lastRemoteStoppedStreamCount) {
-				lastRemoteStoppedStreamCount = stats.stoppedStreamCountRemote;
-				for (Long streamId : streamsWithPendingWrites) {
-					if (!readyWriteStreams.contains(streamId)) {
+			// Probe remaining parked streams directly via streamCapacity():
+			// 1. Upstream quiche 0.30.1 Stream::is_writable() uses strict '<'
+			//    ((off_back + send_lowat) < max_off), so with send_lowat=1 a stream with
+			//    exactly 1 byte of stream credit left is omitted from streamWritableNext()
+			//    even after connection credit reopens.
+			// 2. streamCapacity() also surfaces remote STOP_SENDING / RESET_STREAM directly
+			//    without allocating a Stats snapshot.
+			for (Long streamId : streamsWithPendingWrites) {
+				if (readyWriteStreams.contains(streamId)) {
+					continue;
+				}
+				try {
+					if (conn.streamCapacity(streamId) > 0L) {
 						readyWriteStreams.add(streamId);
 					}
+				} catch (QuicheException e) {
+					readyWriteStreams.add(streamId);
 				}
 			}
 		}
@@ -2033,7 +2020,7 @@ public final class DataChannel implements AutoCloseable {
 						}
 					}
 					if (capacity <= 0L) {
-						if (armStreamWriteWatermark(conn, stream, remaining)) {
+						if (armStreamWriteWatermark(conn, stream)) {
 							continue;
 						}
 						break;
@@ -2060,7 +2047,7 @@ public final class DataChannel implements AutoCloseable {
 
 				if (written < 0) {
 					if (remaining > 0) {
-						armStreamWriteWatermark(conn, stream, remaining);
+						armStreamWriteWatermark(conn, stream);
 					}
 					break;
 				}
@@ -2103,11 +2090,13 @@ public final class DataChannel implements AutoCloseable {
 		return bytesWritten;
 	}
 
-	private boolean armStreamWriteWatermark(Connection conn, DataStream stream, int remaining) {
-		long watermark = Math.max(1L, Math.min(remaining, streamWriteWatermark));
+	private boolean armStreamWriteWatermark(Connection conn, DataStream stream) {
+		// Always arm with watermark 1: quiche checks send_lowat against min(cwnd_available,
+		// max_tx_data - tx_data, stream_cap), so a larger threshold can stall a parked stream
+		// when CUBIC/Reno shrinks CWND to 2*MSS (2,400 B) or when only small credit remains.
 		try {
-			if (conn.streamWritable(stream.getId(), watermark)) {
-				// Capacity already meets watermark; verify before retrying to avoid spinning.
+			if (conn.streamWritable(stream.getId(), 1L)) {
+				// Capacity is already positive; verify before retrying to avoid spinning.
 				return conn.streamCapacity(stream.getId()) > 0L;
 			}
 			return false;
