@@ -603,20 +603,12 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 			String incomingSessionId = incoming.getSessionId();
 			if (incoming.getType() == SignalType.CLOSE) {
 				if (retiredSessions.contains(incomingSessionId)) {
-					// Do not let a late CLOSE for a previously superseded or closed session clobber
-					// the slot's newer OFFER, ANSWER, or rejection CLOSE.
+					// Do not let a late CLOSE for a previously superseded or already-closed session
+					// clobber the slot's newer OFFER, ANSWER, or rejection CLOSE.
 					return null;
 				}
-				if (baseSessionMessage != null && !Objects.equals(baseSessionMessage.getSessionId(), incomingSessionId)) {
-					// Pre-connect rejection CLOSE for a distinct incoming offer while an older
-					// session's OFFER/ANSWER still sits in baseSessionMessage: retire the old base
-					// session so its eventual late CLOSE cannot overwrite newer slot values.
-					rememberRetiredSession(baseSessionMessage.getSessionId());
-				}
-				rememberRetiredSession(incomingSessionId);
-				baseSessionMessage = null;
-				accumulatedCandidates.clear();
-				endOfCandidates = false;
+				// Defer retiring the session and clearing baseSessionMessage until node.storeValue()
+				// confirms announcement so transient failures (e.g. NO_TARGETS) remain retryable.
 				return incoming;
 			}
 			if (incoming.getType() == SignalType.OFFER || incoming.getType() == SignalType.ANSWER) {
@@ -646,6 +638,19 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 						.build();
 			}
 			return incoming;
+		}
+
+		private void commitAnnouncedClose(String closedSessionId) {
+			if (baseSessionMessage != null && !Objects.equals(baseSessionMessage.getSessionId(), closedSessionId)) {
+				// Pre-connect rejection CLOSE for a distinct incoming offer while an older
+				// session's OFFER/ANSWER still sat in baseSessionMessage: retire the old base
+				// session so its eventual late CLOSE cannot overwrite newer slot values.
+				rememberRetiredSession(baseSessionMessage.getSessionId());
+			}
+			rememberRetiredSession(closedSessionId);
+			baseSessionMessage = null;
+			accumulatedCandidates.clear();
+			endOfCandidates = false;
 		}
 
 		Future<Void> send(SignalMessage message) {
@@ -693,6 +698,9 @@ public final class DhtSignalingChannel implements SignalingChannel, AutoCloseabl
 											ChannelException.ErrorCode.SIGNALING_ERROR,
 											"DHT signaling value was not announced to any node (status="
 													+ result.status() + ")"));
+								}
+								if (snapshot.getType() == SignalType.CLOSE) {
+									commitAnnouncedClose(snapshot.getSessionId());
 								}
 								return context.succeededFuture();
 							});

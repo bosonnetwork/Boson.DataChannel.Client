@@ -884,6 +884,90 @@ class DhtSignalingChannelTest {
 		}
 	}
 
+	@Test
+	void failedDhtRejectionCloseCanBeRetriedAfterNoTargets() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		FakeDhtNode dht = new FakeDhtNode(vertx);
+		AnnounceResult announced = dht.nextAnnounceResult;
+
+		var bobToAliceSlot = new CryptoIdentity(
+				DhtSignalingChannel.deriveSlotKeyPair(bob, alice.getId(), bob.getId(), alice.getId()));
+		String session1 = StringUtils.random(16);
+		String session2 = StringUtils.random(16);
+		String session3 = StringUtils.random(16);
+		byte[] fp = fillBytes(32, 88);
+
+		try (DhtSignalingChannel ch = new DhtSignalingChannel(
+				vertx, dht.asNode(), bob, () -> DhtSignalingChannel.SEQUENCE_EPOCH_SECONDS + 12L)) {
+			// 1. Establish session1 ANSWER on the slot.
+			SignalMessage answer1 = SignalMessage.builder(SignalType.ANSWER, session1)
+					.iceCredentials("ufragA1", "passwordA111111111111111")
+					.certFingerprint(fp)
+					.build();
+			ch.send(alice.getId(), answer1).get(5, TimeUnit.SECONDS);
+
+			// 2. First attempt to send rejection CLOSE(session2) fails with NO_TARGETS.
+			SignalMessage reject2 = SignalMessage.builder(SignalType.CLOSE, session2)
+					.reasonCode(2)
+					.build();
+			dht.nextAnnounceResult = AnnounceResult.of(List.of()); // NO_TARGETS
+			CompletionException ex = assertThrows(CompletionException.class,
+					() -> ch.send(alice.getId(), reject2).join());
+			assertInstanceOf(ChannelException.class, ex.getCause());
+			assertEquals(ChannelException.ErrorCode.SIGNALING_ERROR, ((ChannelException) ex.getCause()).getCode());
+			int storesAfterFailedReject = dht.storeCalls.get();
+
+			// 3. Retry of the same CLOSE(session2) after DHT recovers must actually publish to DHT.
+			dht.nextAnnounceResult = announced;
+			ch.send(alice.getId(), reject2).get(5, TimeUnit.SECONDS);
+			assertEquals(storesAfterFailedReject + 1, dht.storeCalls.get(),
+					"Retried CLOSE after NO_TARGETS must call storeValue() and publish");
+
+			Value storedReject = dht.stored.get(bobToAliceSlot.getId());
+			assertNotNull(storedReject);
+			SignalMessage decodedReject = SignalCodec.decode(storedReject.decryptData(alice));
+			assertEquals(SignalType.CLOSE, decodedReject.getType());
+			assertEquals(session2, decodedReject.getSessionId());
+			assertEquals(2, decodedReject.getReasonCode());
+
+			// 4. After confirmed announcement, duplicate CLOSE(session2) and late CLOSE(session1) are suppressed.
+			int storesAfterAnnouncedReject = dht.storeCalls.get();
+			ch.send(alice.getId(), reject2).get(5, TimeUnit.SECONDS);
+			ch.send(alice.getId(), SignalMessage.builder(SignalType.CLOSE, session1).reasonCode(0).build())
+					.get(5, TimeUnit.SECONDS);
+			assertEquals(storesAfterAnnouncedReject, dht.storeCalls.get(),
+					"Confirmed CLOSE(session2) and superseded CLOSE(session1) must be deduplicated");
+
+			// 5. Superseded guard still holds if a CLOSE fails before a newer OFFER supersedes that session.
+			SignalMessage offer3 = SignalMessage.builder(SignalType.OFFER, session3)
+					.iceCredentials("ufragO3", "passwordO333333333333333")
+					.certFingerprint(fp)
+					.tieBreaker(44L)
+					.build();
+			ch.send(alice.getId(), offer3).get(5, TimeUnit.SECONDS);
+
+			dht.nextAnnounceResult = AnnounceResult.of(List.of());
+			assertThrows(CompletionException.class, () -> ch.send(alice.getId(),
+					SignalMessage.builder(SignalType.CLOSE, session3).reasonCode(0).build()).join());
+
+			dht.nextAnnounceResult = announced;
+			String session4 = StringUtils.random(16);
+			SignalMessage offer4 = SignalMessage.builder(SignalType.OFFER, session4)
+					.iceCredentials("ufragO4", "passwordO444444444444444")
+					.certFingerprint(fp)
+					.tieBreaker(55L)
+					.build();
+			ch.send(alice.getId(), offer4).get(5, TimeUnit.SECONDS);
+			int storesAfterOffer4 = dht.storeCalls.get();
+
+			ch.send(alice.getId(), SignalMessage.builder(SignalType.CLOSE, session3).reasonCode(0).build())
+					.get(5, TimeUnit.SECONDS);
+			assertEquals(storesAfterOffer4, dht.storeCalls.get(),
+					"Superseded session3 CLOSE must stay suppressed once OFFER(session4) takes over");
+		}
+	}
+
 	private static Value encryptedValue(CryptoIdentity slotIdentity, Id recipient, int seq, SignalMessage msg)
 			throws ChannelException {
 		return Value.encryptedBuilder()

@@ -263,8 +263,12 @@ public final class DataChannelManager implements AutoCloseable {
 			if (!pending.claimed) {
 				pending.claimed = true;
 				pending.result.tryFail(new CancellationException("openChannel cancelled"));
-				if (ch != null && !ch.isClosed()) {
-					ch.close(0L, "open cancelled");
+				if (ch != null) {
+					// Keep the peer slot reserved until cancellation signaling (CLOSE) has been
+					// sent so a replacement OFFER cannot overtake CLOSE on DHT signaling.
+					ch.closeAndAwaitSignaling(0L, "open cancelled")
+							.onComplete(ignored -> runOnContext(() -> finishPendingOutbound(pending)));
+					return;
 				}
 				finishPendingOutbound(pending);
 				return;
@@ -364,14 +368,16 @@ public final class DataChannelManager implements AutoCloseable {
 					return;
 				}
 				pending.claimed = true;
-				try {
-					if (ar.failed()) {
-						pending.result.tryFail(ar.cause());
-					} else {
+				if (ar.failed()) {
+					pending.result.tryFail(ar.cause());
+					created.signalingCloseFuture()
+							.onComplete(ignored -> runOnContext(() -> finishPendingOutbound(pending)));
+				} else {
+					try {
 						pending.result.tryComplete(ar.result());
+					} finally {
+						finishPendingOutbound(pending);
 					}
-				} finally {
-					finishPendingOutbound(pending);
 				}
 			}));
 
@@ -542,14 +548,16 @@ public final class DataChannelManager implements AutoCloseable {
 				}
 				outbound.channel = answerer;
 				answerer.readyFuture().onComplete(ar -> runOnContext(() -> {
-					try {
-						if (ar.failed()) {
-							outbound.result.tryFail(ar.cause());
-						} else {
+					if (ar.failed()) {
+						outbound.result.tryFail(ar.cause());
+						answerer.signalingCloseFuture()
+								.onComplete(ignored -> runOnContext(() -> finishPendingOutbound(outbound)));
+					} else {
+						try {
 							outbound.result.tryComplete(ar.result());
+						} finally {
+							finishPendingOutbound(outbound);
 						}
-					} finally {
-						finishPendingOutbound(outbound);
 					}
 				}));
 			} finally {
@@ -785,14 +793,16 @@ public final class DataChannelManager implements AutoCloseable {
 
 		incomingOffer.handedOff = true;
 		answerer.readyFuture().onComplete(ar -> runOnContext(() -> {
-			try {
-				if (ar.failed()) {
-					promise.tryFail(ar.cause());
-				} else {
+			if (ar.failed()) {
+				promise.tryFail(ar.cause());
+				answerer.signalingCloseFuture()
+						.onComplete(ignored -> runOnContext(() -> finishInboundNegotiation(incomingOffer.remotePeerId)));
+			} else {
+				try {
 					promise.tryComplete(ar.result());
+				} finally {
+					finishInboundNegotiation(incomingOffer.remotePeerId);
 				}
-			} finally {
-				finishInboundNegotiation(incomingOffer.remotePeerId);
 			}
 		}));
 	}

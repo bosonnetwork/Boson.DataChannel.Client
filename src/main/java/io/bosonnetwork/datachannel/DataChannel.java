@@ -171,6 +171,7 @@ public final class DataChannel implements AutoCloseable {
 
 	private final Promise<DataChannel> readyPromise;
 	private final Promise<Void> closePromise;
+	private final Promise<Void> signalingClosePromise;
 
 	private @Nullable IceAgent iceAgent;
 	private int iceStreamId = -1;
@@ -224,6 +225,7 @@ public final class DataChannel implements AutoCloseable {
 		this.vertx = this.context.vertx();
 		this.readyPromise = context.promise();
 		this.closePromise = context.promise();
+		this.signalingClosePromise = context.promise();
 		this.deviceIdentity = Objects.requireNonNull(deviceIdentity, "deviceIdentity");
 		this.remotePeerId = Objects.requireNonNull(remotePeerId, "remotePeerId");
 		this.sessionId = sessionId;
@@ -520,6 +522,16 @@ public final class DataChannel implements AutoCloseable {
 		return closePromise.future();
 	}
 
+	Future<Void> closeAndAwaitSignaling(long applicationErrorCode, String reason) {
+		Objects.requireNonNull(reason, "reason");
+		runOnContext(() -> initiateGracefulClose(applicationErrorCode, reason, null, false));
+		return signalingClosePromise.future();
+	}
+
+	Future<Void> signalingCloseFuture() {
+		return signalingClosePromise.future();
+	}
+
 	// Called by DataChannelManager when this offer yields to a winning simultaneous remote offer.
 	void yieldSilentlyForGlare(boolean retireSignal) {
 		runOnContext(() -> {
@@ -536,6 +548,7 @@ public final class DataChannel implements AutoCloseable {
 		silentYield = true;
 		disposed = true;
 		state = ChannelState.CLOSED;
+		signalingClosePromise.tryComplete();
 		closePromise.tryComplete();
 	}
 
@@ -2021,13 +2034,20 @@ public final class DataChannel implements AutoCloseable {
 		if (!skipSignalingClose && initialSignalSent) {
 			// Also retire any lingering signaling snapshot (e.g., DHT OFFER/ANSWER) with a CLOSE tombstone.
 			try {
-				signaling.send(remotePeerId, SignalMessage.builder(SignalType.CLOSE, sessionId)
+				CompletableFuture<Void> closeSend = signaling.send(remotePeerId, SignalMessage.builder(SignalType.CLOSE, sessionId)
 						.reasonCode((int) appErrorCode)
-						.build())
-						.exceptionally(err -> null);
+						.build());
+				if (closeSend != null) {
+					closeSend.whenComplete((ignored, err) -> signalingClosePromise.tryComplete());
+				} else {
+					signalingClosePromise.tryComplete();
+				}
 			} catch (RuntimeException e) {
 				log.debug("Error sending signaling CLOSE to {}: {}", remotePeerId, e.getMessage());
+				signalingClosePromise.tryComplete();
 			}
+		} else {
+			signalingClosePromise.tryComplete();
 		}
 
 		IceAgent agent = iceAgent;
