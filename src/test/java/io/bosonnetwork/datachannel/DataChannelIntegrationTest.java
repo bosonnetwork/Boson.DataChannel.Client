@@ -39,6 +39,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -3112,6 +3113,124 @@ class DataChannelIntegrationTest {
 			// the peer slot so open2 starts and connects cleanly.
 			DataChannel ch2 = open2.get(15, TimeUnit.SECONDS);
 			assertEquals(ChannelState.CONNECTED, ch2.getState());
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void peerStopSendingUnderBackpressureFailsPendingWriteWithErrorCode() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		InMemorySignalingBus bus = newBus();
+
+		DataChannelConfig tightConfig = DataChannelConfig.builder()
+				.connectTimeout(Duration.ofSeconds(15))
+				.initialMaxData(16 * 1024L)
+				.initialMaxStreamData(16 * 1024L)
+				.streamReadBufferBytes(16 * 1024)
+				.bindAddresses(List.of(localNonLoopbackIpv4()))
+				.build();
+
+		CompletableFuture<DataStream> bobStreamFut = new CompletableFuture<>();
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
+				.userId(alice.getId())
+				.deviceIdentity(alice)
+				.config(tightConfig)
+				.build();
+			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
+					.userId(bob.getId())
+					.deviceIdentity(bob)
+					.config(tightConfig)
+					.incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {
+						@Override
+						public void onStream(DataChannel channel, DataStream stream) {
+							stream.pause();
+							bobStreamFut.complete(stream);
+						}
+					}))
+					.build()) {
+			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
+			DataStream tx = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
+
+			// Fill both stream and connection flow-control windows (16 KiB) while Bob is paused,
+			// then queue an additional blocked write that must park waiting on capacity.
+			byte[] block = new byte[16 * 1024];
+			new Random(101L).nextBytes(block);
+			await(tx.write(Buffer.buffer(block)), 5, TimeUnit.SECONDS);
+			Future<Void> blockedWrite = tx.write(Buffer.buffer(block));
+			Future<Void> secondBlocked = tx.write(Buffer.buffer(block));
+
+			DataStream rx = bobStreamFut.get(10, TimeUnit.SECONDS);
+			Thread.sleep(100);
+			assertFalse(blockedWrite.isComplete(), "Write must remain parked while flow-control window is full");
+
+			// Bob sends STOP_SENDING(0x55) without advancing the flow-control window.
+			await(rx.reset(0x55L), 5, TimeUnit.SECONDS);
+
+			ExecutionException err = assertThrows(ExecutionException.class, () -> await(blockedWrite, 5, TimeUnit.SECONDS));
+			ChannelException ce = assertInstanceOf(ChannelException.class, err.getCause());
+			assertEquals(ChannelException.ErrorCode.STREAM_RESET, ce.getCode());
+			assertEquals(0x55L, ce.getApplicationErrorCode());
+
+			ExecutionException err2 = assertThrows(ExecutionException.class, () -> await(secondBlocked, 5, TimeUnit.SECONDS));
+			assertInstanceOf(ChannelException.class, err2.getCause());
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void zeroByteFinSucceedsWhenFlowControlWindowIsExhausted() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		InMemorySignalingBus bus = newBus();
+
+		DataChannelConfig tightConfig = DataChannelConfig.builder()
+				.connectTimeout(Duration.ofSeconds(15))
+				.initialMaxData(16 * 1024L)
+				.initialMaxStreamData(16 * 1024L)
+				.streamReadBufferBytes(16 * 1024)
+				.bindAddresses(List.of(localNonLoopbackIpv4()))
+				.build();
+
+		CompletableFuture<DataStream> bobStreamFut = new CompletableFuture<>();
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
+				.userId(alice.getId())
+				.deviceIdentity(alice)
+				.config(tightConfig)
+				.build();
+			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
+					.userId(bob.getId())
+					.deviceIdentity(bob)
+					.config(tightConfig)
+					.incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {
+						@Override
+						public void onStream(DataChannel channel, DataStream stream) {
+							stream.pause();
+							bobStreamFut.complete(stream);
+						}
+					}))
+					.build()) {
+			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
+			DataStream tx = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
+
+			// Exhaust the entire 16 KiB stream and connection window while Bob is paused.
+			byte[] payload = new byte[16 * 1024];
+			new Random(202L).nextBytes(payload);
+			await(tx.write(Buffer.buffer(payload)), 5, TimeUnit.SECONDS);
+			DataStream rx = bobStreamFut.get(10, TimeUnit.SECONDS);
+			Thread.sleep(100);
+
+			// Zero-byte FIN does not consume flow-control credit and must succeed immediately even
+			// while data capacity is zero.
+			await(tx.end(), 5, TimeUnit.SECONDS);
+
+			CompletableFuture<byte[]> received = readAllStream(rx);
+			rx.resume();
+			assertArrayEquals(payload, received.get(10, TimeUnit.SECONDS));
 
 			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
 			bobMgr.closeAll().get(5, TimeUnit.SECONDS);

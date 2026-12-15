@@ -368,9 +368,12 @@ mvn -pl clients/data-channel -am test -Pstress -Dtest=TunnelStressTest -Dsurefir
 
 # Run the tunnel connection latency and single-connection throughput measurements:
 mvn -pl clients/data-channel -am test -Pstress '-Dtest=TunnelStressTest#measureConnectionLatency+measureSingleConnectionThroughput' -Dsurefire.failIfNoSpecifiedTests=false -Dgpg.skip=true
+
+# Run the opt-in @Tag("benchmark") throughput suite (disables -Xcheck:jni):
+mvn -pl clients/data-channel -am test -Pbenchmark -Dsurefire.failIfNoSpecifiedTests=false -Dgpg.skip=true
 ```
 
-Surefire runs with `-Xcheck:jni` enabled and covers:
+Surefire runs with `-Xcheck:jni` enabled by default (override via `-Dsurefire.argLine=` or use `-Pbenchmark`) and covers:
 
 - Compact CBOR signaling round-trips, `appData` bounds/validation, `toBuilder()`, binary candidate packing, and DHT 808-byte budget trimming (`SignalCodecTest`, `DhtSignalingChannelTest`)
 - Configuration defaults, validation, `CongestionControl`, `offerAdmissionTimeout`, and `toBuilder()` round-trips (`DataChannelConfigTest`)
@@ -380,6 +383,7 @@ Surefire runs with `-Xcheck:jni` enabled and covers:
 - P2P TCP tunnel CBOR `appData` validation, `TunnelPolicy` peer/endpoint matching, forward (`-L`) and reverse (`-R` with ephemeral port) multi-connection transfers, interactive async approval/rejection/cancellation, dial/bind failure isolation, and shared-manager ALPN multiplexing (`TunnelUnitTest`, `TunnelIntegrationTest`)
 - Opt-in (`-Pstress`) high-volume concurrent stream and credit-reuse stress testing (`DataChannelStressTest`)
 - Opt-in (`-Pstress`) forward and reverse TCP tunnel stress testing with SHA-256 echo verification, per-batch TCP/QUIC cleanup checks, connection latency statistics, and single-connection throughput (`TunnelStressTest`)
+- Opt-in (`-Pbenchmark`) reproducible throughput benchmark suite comparing direct TCP, bare `DataStream`, single-connection `Tunnel` (64 MiB and 512 MiB), and 64-connection concurrent `Tunnel` batches (default and tight windows) with QUIC packet/loss/flow-control statistics (`ThroughputBenchmarkTest`)
 
 ## License
 

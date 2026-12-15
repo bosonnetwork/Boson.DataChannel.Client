@@ -39,6 +39,7 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.Enumeration;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -49,12 +50,22 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelOption;
+import io.netty.channel.FixedRecvByteBufAllocator;
+import io.netty.channel.socket.DatagramChannel;
+import io.netty.channel.socket.DatagramPacket;
+import io.netty.channel.socket.InternetProtocolFamily;
+import io.netty.util.ReferenceCountUtil;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
-import io.vertx.core.datagram.DatagramSocket;
-import io.vertx.core.datagram.DatagramSocketOptions;
+import io.vertx.core.internal.ContextInternal;
+import io.vertx.core.internal.VertxInternal;
 import io.vertx.core.net.NetClient;
 import io.vertx.core.net.NetClientOptions;
 import io.vertx.core.net.NetSocket;
@@ -95,8 +106,10 @@ import io.bosonnetwork.quiche.QuicheException;
 import io.bosonnetwork.quiche.RecvInfo;
 import io.bosonnetwork.quiche.SendInfo;
 import io.bosonnetwork.quiche.Shutdown;
+import io.bosonnetwork.quiche.Stats;
 import io.bosonnetwork.quiche.StreamResult;
 import io.bosonnetwork.quiche.TlsConfig;
+import io.bosonnetwork.quiche.TransportParams;
 import io.bosonnetwork.utils.MonotonicClock;
 import io.bosonnetwork.vertx.ContextualFuture;
 import io.bosonnetwork.vertx.VertxContext;
@@ -129,6 +142,13 @@ public final class DataChannel implements AutoCloseable {
 	private static final long GRACEFUL_CLOSE_TIMEOUT_MS = 500L;
 	private static final long SIGNALING_CLOSE_TIMEOUT_MS = 5_000L;
 	private static final int MAX_EARLY_QUIC_PACKETS = 16;
+	private static final int UDP_RECV_BUFFER_CAPACITY = 2048;
+	private static final int UDP_MAX_MESSAGES_PER_READ = 64;
+	private static final int UDP_FLUSH_BATCH_SIZE = 64;
+	private static final int UDP_SO_RCVBUF_BYTES = 2 * 1024 * 1024;
+	private static final int UDP_SO_SNDBUF_BYTES = 1024 * 1024;
+	private static final int STREAM_WRITE_QUANTUM = 32 * 1024;
+	private static final long DEFAULT_STREAM_WRITE_WATERMARK = 4 * 1024L;
 
 	// Stable virtual addresses presented to BosonQuiche so ICE candidate pair switches do not
 	// destabilize QUIC's path state.
@@ -138,7 +158,9 @@ public final class DataChannel implements AutoCloseable {
 			new InetSocketAddress(InetAddress.getLoopbackAddress(), 20000);
 
 	private final VertxContext context;
+	private final ContextInternal ctxInternal;
 	private final Vertx vertx;
+	private final VertxInternal vertxInternal;
 
 	private final CryptoIdentity deviceIdentity;
 	private final Id remotePeerId;
@@ -199,14 +221,25 @@ public final class DataChannel implements AutoCloseable {
 	private long nextLocalUniStreamId;
 	private final Map<Long, DataStream> streams = new HashMap<>();
 	private final Set<Long> streamsWithPendingWrites = new LinkedHashSet<>();
+	private final Set<Long> readyWriteStreams = new LinkedHashSet<>();
+	private long streamWriteWatermark = DEFAULT_STREAM_WRITE_WATERMARK;
+	private long lastRemoteStoppedStreamCount;
 
-	private final Map<InetSocketAddress, DatagramSocket> udpSockets = new HashMap<>();
+	private final Map<InetSocketAddress, DatagramChannel> udpSockets = new HashMap<>();
 	private final Map<SocketTuple, NetSocket> tcpSockets = new HashMap<>();
 	private final Map<SocketTuple, NetClient> tcpClients = new HashMap<>();
 	private final Set<NetClient> pendingNetClients = new LinkedHashSet<>();
 
+	// UDP receive-burst and write-flush batching state owned exclusively by context.
+	private boolean udpBatchFedQuic;
+	private int udpFlushBatchDepth;
+	private int udpPendingFlushPackets;
+	private @Nullable DatagramChannel pendingUdpFlushChannel;
+	private @Nullable List<DatagramChannel> pendingUdpFlushExtra;
+
 	private long iceTimerId = -1L;
 	private long quicTimerId = -1L;
+	private long quicTimerDeadlineNanos = Long.MIN_VALUE;
 	private long connectTimerId = -1L;
 	private long keepaliveTimerId = -1L;
 	private long closeTimerId = -1L;
@@ -224,7 +257,9 @@ public final class DataChannel implements AutoCloseable {
 				IceServerProvider iceServerProvider, DataChannelListener listener,
 				@Nullable Consumer<DataChannel> onTerminateCallback) throws ChannelException {
 		this.context = VertxContext.ofNew(vertx);
+		this.ctxInternal = (ContextInternal) this.context.context();
 		this.vertx = this.context.vertx();
+		this.vertxInternal = (VertxInternal) this.vertx;
 		this.readyPromise = context.promise();
 		this.closePromise = context.promise();
 		this.signalingClosePromise = context.promise();
@@ -372,6 +407,15 @@ public final class DataChannel implements AutoCloseable {
 	Future<Integer> trackedStreamCount() {
 		Promise<Integer> promise = context.promise();
 		runOnContext(() -> promise.tryComplete(streams.size()));
+		return promise.future();
+	}
+
+	Future<@Nullable Stats> quicStats() {
+		Promise<@Nullable Stats> promise = context.promise();
+		runOnContext(() -> {
+			Connection conn = quicConn;
+			promise.tryComplete((conn != null && !disposed) ? conn.stats() : null);
+		});
 		return promise.future();
 	}
 
@@ -878,27 +922,59 @@ public final class DataChannel implements AutoCloseable {
 
 	private Future<InetSocketAddress> bindUdpSocket(InetAddress ip) {
 		Promise<InetSocketAddress> promise = context.promise();
-		DatagramSocketOptions opts = new DatagramSocketOptions()
-				.setIpV6(ip instanceof Inet6Address);
-		DatagramSocket socket = vertx.createDatagramSocket(opts);
-		socket.listen(0, ip.getHostAddress()).onComplete(ar -> {
-			if (ar.failed()) {
-				socket.close();
-				promise.tryFail(ar.cause());
+		InternetProtocolFamily family = (ip instanceof Inet6Address)
+				? InternetProtocolFamily.IPv6
+				: InternetProtocolFamily.IPv4;
+		DatagramChannel channel = vertxInternal.transport().datagramChannel(family);
+		channel.config().setOption(ChannelOption.DATAGRAM_CHANNEL_ACTIVE_ON_REGISTRATION, Boolean.TRUE);
+		channel.config().setAutoRead(false);
+		try {
+			channel.config().setOption(ChannelOption.SO_RCVBUF, UDP_SO_RCVBUF_BYTES);
+		} catch (RuntimeException e) {
+			log.debug("Could not set UDP SO_RCVBUF to {}: {}", UDP_SO_RCVBUF_BYTES, e.getMessage());
+		}
+		try {
+			channel.config().setOption(ChannelOption.SO_SNDBUF, UDP_SO_SNDBUF_BYTES);
+		} catch (RuntimeException e) {
+			log.debug("Could not set UDP SO_SNDBUF to {}: {}", UDP_SO_SNDBUF_BYTES, e.getMessage());
+		}
+		channel.config().setRecvByteBufAllocator(
+				new FixedRecvByteBufAllocator(UDP_RECV_BUFFER_CAPACITY).maxMessagesPerRead(UDP_MAX_MESSAGES_PER_READ));
+		UdpChannelHandler handler = new UdpChannelHandler();
+		channel.pipeline().addLast("datachannel-udp", handler);
+
+		ChannelFuture regFuture = ctxInternal.nettyEventLoop().register(channel);
+		regFuture.addListener(reg -> {
+			if (!reg.isSuccess()) {
+				channel.close();
+				Throwable cause = reg.cause();
+				runOnContext(() -> promise.tryFail(cause != null ? cause : new IOException("UDP channel registration failed")));
 				return;
 			}
-			InetSocketAddress localAddr = toInetSocketAddress(socket.localAddress());
-			if (disposed || state == ChannelState.CLOSING || isClosed()) {
-				socket.close();
-				promise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED, "Channel closed during bind"));
-				return;
-			}
-			udpSockets.put(localAddr, socket);
-			socket.handler(packet -> {
-				InetSocketAddress from = toInetSocketAddress(packet.sender());
-				onSocketRecv(TransportType.UDP, from, localAddr, packet.data());
-			});
-			promise.tryComplete(localAddr);
+			channel.bind(new InetSocketAddress(ip, 0)).addListener(bind -> runOnContext(() -> {
+				if (!bind.isSuccess()) {
+					channel.close();
+					Throwable cause = bind.cause();
+					promise.tryFail(cause != null ? cause : new IOException("UDP channel bind failed"));
+					return;
+				}
+				InetSocketAddress rawLocal = channel.localAddress();
+				if (rawLocal == null) {
+					channel.close();
+					promise.tryFail(new IllegalStateException("Bound UDP channel has no local address"));
+					return;
+				}
+				InetSocketAddress localAddr = normalizeSocketAddress(rawLocal);
+				if (disposed || state == ChannelState.CLOSING || isClosed()) {
+					channel.close();
+					promise.tryFail(new ChannelException(ChannelException.ErrorCode.CLOSED, "Channel closed during bind"));
+					return;
+				}
+				handler.localAddr = localAddr;
+				udpSockets.put(localAddr, channel);
+				channel.config().setAutoRead(true);
+				promise.tryComplete(localAddr);
+			}));
 		});
 		return promise.future();
 	}
@@ -1040,19 +1116,24 @@ public final class DataChannel implements AutoCloseable {
 	}
 
 	private void drainIceTransmit(IceAgent agent, long now) {
-		while (!disposed) {
-			iceTxBuf.clear();
-			TransmitInfo info;
-			try {
-				info = agent.pollTransmit(iceTxBuf, now);
-			} catch (IceException e) {
-				log.warn("ICE pollTransmit failed: {}", e.getMessage());
-				break;
+		beginUdpFlushBatch();
+		try {
+			while (!disposed) {
+				iceTxBuf.clear();
+				TransmitInfo info;
+				try {
+					info = agent.pollTransmit(iceTxBuf, now);
+				} catch (IceException e) {
+					log.warn("ICE pollTransmit failed: {}", e.getMessage());
+					break;
+				}
+				if (info == null) {
+					break;
+				}
+				sendWirePacket(info, iceTxBuf);
 			}
-			if (info == null) {
-				break;
-			}
-			sendWirePacket(info, iceTxBuf);
+		} finally {
+			endUdpFlushBatch();
 		}
 	}
 
@@ -1253,39 +1334,163 @@ public final class DataChannel implements AutoCloseable {
 				client.close();
 			}
 		} else if (transport == TransportType.UDP && from != null) {
-			DatagramSocket sock = udpSockets.remove(from);
-			if (sock != null) {
-				sock.close();
+			DatagramChannel ch = udpSockets.remove(from);
+			if (ch != null) {
+				if (pendingUdpFlushChannel == ch) {
+					pendingUdpFlushChannel = null;
+				}
+				if (pendingUdpFlushExtra != null) {
+					pendingUdpFlushExtra.remove(ch);
+				}
+				ch.flush();
+				ch.close();
 			}
 		}
 	}
 
 	// ---- Wire packet I/O ------------------------------------------------------------------------
 
+	private void beginUdpFlushBatch() {
+		udpFlushBatchDepth++;
+	}
+
+	private void endUdpFlushBatch() {
+		if (udpFlushBatchDepth > 0 && --udpFlushBatchDepth == 0) {
+			flushPendingUdpChannels();
+		}
+	}
+
+	private void flushPendingUdpChannels() {
+		DatagramChannel primary = pendingUdpFlushChannel;
+		if (primary != null) {
+			pendingUdpFlushChannel = null;
+			if (primary.isActive()) {
+				primary.flush();
+			}
+		}
+		List<DatagramChannel> extra = pendingUdpFlushExtra;
+		if (extra != null && !extra.isEmpty()) {
+			for (DatagramChannel ch : extra) {
+				if (ch.isActive()) {
+					ch.flush();
+				}
+			}
+			extra.clear();
+		}
+		udpPendingFlushPackets = 0;
+	}
+
 	private void sendWirePacket(TransmitInfo info, ByteBuffer buf) {
 		int len = info.length();
 		if (len <= 0) {
 			return;
 		}
-		byte[] bytes = new byte[len];
 		buf.flip();
-		buf.get(bytes);
-		Buffer payload = Buffer.buffer(bytes);
 
 		if (info.transport() == TransportType.UDP) {
-			DatagramSocket sock = udpSockets.get(info.from());
-			if (sock != null) {
-				sock.send(payload, info.to().getPort(), info.to().getAddress().getHostAddress());
+			DatagramChannel ch = udpSockets.get(info.from());
+			if (ch != null && ch.isActive()) {
+				ByteBuf outBuf = ch.alloc().directBuffer(len, len);
+				outBuf.writeBytes(buf);
+				ch.write(new DatagramPacket(outBuf, info.to()), ch.voidPromise());
+				if (udpFlushBatchDepth > 0) {
+					if (pendingUdpFlushChannel == null) {
+						pendingUdpFlushChannel = ch;
+					} else if (pendingUdpFlushChannel != ch) {
+						if (pendingUdpFlushExtra == null) {
+							pendingUdpFlushExtra = new ArrayList<>(4);
+						}
+						if (!pendingUdpFlushExtra.contains(ch)) {
+							pendingUdpFlushExtra.add(ch);
+						}
+					}
+					if (++udpPendingFlushPackets >= UDP_FLUSH_BATCH_SIZE) {
+						flushPendingUdpChannels();
+					}
+				} else {
+					ch.flush();
+				}
 			} else {
 				log.debug("No UDP socket bound for {}", info.from());
 			}
 		} else if (info.transport() == TransportType.TCP) {
+			byte[] bytes = new byte[len];
+			buf.get(bytes);
 			NetSocket sock = tcpSockets.get(new SocketTuple(info.from(), info.to()));
 			if (sock != null) {
-				sock.write(payload);
+				sock.write(Buffer.buffer(bytes));
 			} else {
 				log.debug("No TCP socket connected for {} -> {}", info.from(), info.to());
 			}
+		}
+	}
+
+	private void onUdpDatagram(InetSocketAddress local, DatagramPacket packet) {
+		IceAgent agent = iceAgent;
+		if (agent == null || disposed) {
+			return;
+		}
+		InetSocketAddress rawFrom = packet.sender();
+		if (rawFrom == null) {
+			return;
+		}
+		ByteBuf content = packet.content();
+		int len = content.readableBytes();
+		if (len == 0) {
+			return;
+		}
+		if (len > iceRxBuf.capacity()) {
+			log.debug("Dropping oversized incoming UDP packet ({} bytes)", len);
+			return;
+		}
+
+		InetSocketAddress from = normalizeSocketAddress(rawFrom);
+		ByteBuffer rxBuf;
+		if (content.isDirect() && content.nioBufferCount() == 1) {
+			rxBuf = content.internalNioBuffer(content.readerIndex(), len);
+		} else {
+			iceRxBuf.clear();
+			iceRxBuf.limit(len);
+			content.getBytes(content.readerIndex(), iceRxBuf);
+			iceRxBuf.flip();
+			rxBuf = iceRxBuf;
+		}
+
+		iceDataBuf.clear();
+		RecvResult result;
+		try {
+			result = agent.handleRecv(iceStreamId, iceComponentId, TransportType.UDP,
+					from, local, rxBuf, iceDataBuf, nowNanos());
+		} catch (IceException e) {
+			log.debug("ICE handleRecv error: {}", e.getMessage());
+			return;
+		}
+
+		if (result.dataLength() > 0) {
+			iceDataBuf.flip();
+			udpBatchFedQuic |= handleIncomingQuicPacket(iceDataBuf);
+		}
+		if (result.hasMoreData()) {
+			while (!disposed) {
+				iceDataBuf.clear();
+				PendingPacket pending;
+				try {
+					pending = agent.pollRecv(iceStreamId, iceDataBuf);
+				} catch (IceException e) {
+					log.debug("ICE pollRecv error: {}", e.getMessage());
+					break;
+				}
+				if (pending == null) {
+					break;
+				}
+				iceDataBuf.flip();
+				udpBatchFedQuic |= handleIncomingQuicPacket(iceDataBuf);
+			}
+		}
+		if (result.handledAsIce() && !disposed) {
+			// Process ICE state transitions (e.g. candidate pair selection) immediately after
+			// consuming iceDataBuf so subsequent QUIC packets in the same burst see updated state.
+			driveIce();
 		}
 	}
 
@@ -1501,14 +1706,18 @@ public final class DataChannel implements AutoCloseable {
 		}
 
 		if (quicEstablished) {
-			cachedMaxDatagramSize = conn.dgramMaxWritableLen();
-			drainIncomingDatagrams(conn);
-			drainReadableStreams(conn);
+			if (conn.isReadable()) {
+				if (config.getDatagramQueueCapacity() > 0 && conn.dgramRecvQueueLen() > 0) {
+					drainIncomingDatagrams(conn);
+				}
+				drainReadableStreams(conn);
+			}
 			flushAllPendingWrites(conn);
 		}
 
-		driveQuicSend();
-		checkQuicTerminalState(conn);
+		if (driveQuicSend()) {
+			checkQuicTerminalState(conn);
+		}
 	}
 
 	private void onQuicEstablished(Connection conn) {
@@ -1526,6 +1735,25 @@ public final class DataChannel implements AutoCloseable {
 
 		quicEstablished = true;
 		cachedMaxDatagramSize = conn.dgramMaxWritableLen();
+		TransportParams peerParams = conn.peerTransportParams();
+		if (peerParams != null) {
+			long minPeerWindow = Long.MAX_VALUE;
+			if (peerParams.peerInitialMaxData > 0L) {
+				minPeerWindow = Math.min(minPeerWindow, peerParams.peerInitialMaxData);
+			}
+			if (peerParams.peerInitialMaxStreamDataBidiLocal > 0L) {
+				minPeerWindow = Math.min(minPeerWindow, peerParams.peerInitialMaxStreamDataBidiLocal);
+			}
+			if (peerParams.peerInitialMaxStreamDataBidiRemote > 0L) {
+				minPeerWindow = Math.min(minPeerWindow, peerParams.peerInitialMaxStreamDataBidiRemote);
+			}
+			if (peerParams.peerInitialMaxStreamDataUni > 0L) {
+				minPeerWindow = Math.min(minPeerWindow, peerParams.peerInitialMaxStreamDataUni);
+			}
+			if (minPeerWindow < Long.MAX_VALUE) {
+				streamWriteWatermark = Math.max(1L, Math.min(DEFAULT_STREAM_WRITE_WATERMARK, minPeerWindow / 4L));
+			}
+		}
 		byte[] proto = conn.applicationProto();
 		if (proto.length > 0) {
 			negotiatedAlpn = new String(proto, StandardCharsets.UTF_8);
@@ -1559,21 +1787,51 @@ public final class DataChannel implements AutoCloseable {
 		}
 	}
 
+	private DataStream getOrCreateReadableStream(long streamId) {
+		DataStream stream = streams.get(streamId);
+		if (stream == null) {
+			boolean bidi = (streamId & 0x2L) == 0L;
+			boolean serverInitiated = (streamId & 0x1L) != 0L;
+			boolean localInit = (serverInitiated == offerer);
+			stream = new DataStream(this, streamId, bidi, localInit);
+			streams.put(streamId, stream);
+			DataStream newStream = stream;
+			invokeListener(() -> listener.onStream(this, newStream));
+		}
+		return stream;
+	}
+
 	private void drainReadableStreams(Connection conn) {
-		long[] readableIds = conn.readable();
-		for (long streamId : readableIds) {
+		long prevId = -1L;
+		long streamId = conn.streamReadableNext();
+		while (streamId >= 0L && streamId != prevId) {
 			if (disposed || state != ChannelState.CONNECTED) {
 				return;
 			}
-			DataStream stream = streams.get(streamId);
-			if (stream == null) {
-				boolean bidi = (streamId & 0x2L) == 0L;
-				boolean serverInitiated = (streamId & 0x1L) != 0L;
-				boolean localInit = (serverInitiated == offerer);
-				stream = new DataStream(this, streamId, bidi, localInit);
-				streams.put(streamId, stream);
-				DataStream newStream = stream;
-				invokeListener(() -> listener.onStream(this, newStream));
+			DataStream stream = getOrCreateReadableStream(streamId);
+			if (disposed || state != ChannelState.CONNECTED) {
+				return;
+			}
+			drainStreamRead(conn, stream);
+			if (disposed || state != ChannelState.CONNECTED) {
+				return;
+			}
+			prevId = streamId;
+			streamId = conn.streamReadableNext();
+		}
+		if (streamId < 0L || disposed || state != ChannelState.CONNECTED) {
+			return;
+		}
+		// Fallback when a stream stayed readable due to local read backpressure: snapshot
+		// remaining readable streams so other streams behind the paused stream are still drained.
+		long[] readableIds = conn.readable();
+		for (long id : readableIds) {
+			if (disposed || state != ChannelState.CONNECTED) {
+				return;
+			}
+			DataStream stream = getOrCreateReadableStream(id);
+			if (disposed || state != ChannelState.CONNECTED) {
+				return;
 			}
 			drainStreamRead(conn, stream);
 		}
@@ -1628,28 +1886,58 @@ public final class DataChannel implements AutoCloseable {
 
 	private void flushAllPendingWrites(Connection conn) {
 		if (streamsWithPendingWrites.isEmpty()) {
+			readyWriteStreams.clear();
 			return;
 		}
-		List<Long> pendingIds = new ArrayList<>(streamsWithPendingWrites);
-		for (Long streamId : pendingIds) {
-			if (disposed || state != ChannelState.CONNECTED) {
-				return;
+		long writableId;
+		while ((writableId = conn.streamWritableNext()) >= 0L) {
+			if (streamsWithPendingWrites.contains(writableId)) {
+				readyWriteStreams.add(writableId);
 			}
-			DataStream stream = streams.get(streamId);
-			if (stream == null || stream.pendingWrites.isEmpty()) {
-				streamsWithPendingWrites.remove(streamId);
-				continue;
+		}
+		if (streamsWithPendingWrites.size() > readyWriteStreams.size()) {
+			Stats stats = conn.stats();
+			if (stats.stoppedStreamCountRemote != lastRemoteStoppedStreamCount) {
+				lastRemoteStoppedStreamCount = stats.stoppedStreamCountRemote;
+				for (Long streamId : streamsWithPendingWrites) {
+					if (!readyWriteStreams.contains(streamId)) {
+						readyWriteStreams.add(streamId);
+					}
+				}
 			}
-			flushStreamWrites(conn, stream);
+		}
+		while (!readyWriteStreams.isEmpty() && !disposed && state == ChannelState.CONNECTED) {
+			int passSize = readyWriteStreams.size();
+			int passBytes = 0;
+			for (int i = 0; i < passSize && !readyWriteStreams.isEmpty(); i++) {
+				if (disposed || state != ChannelState.CONNECTED) {
+					return;
+				}
+				Iterator<Long> it = readyWriteStreams.iterator();
+				Long streamId = it.next();
+				it.remove();
+				DataStream stream = streams.get(streamId);
+				if (stream == null || stream.pendingWrites.isEmpty()) {
+					streamsWithPendingWrites.remove(streamId);
+					continue;
+				}
+				int quantum = (streamsWithPendingWrites.size() <= 1) ? Integer.MAX_VALUE : STREAM_WRITE_QUANTUM;
+				passBytes += flushStreamWrites(conn, stream, quantum);
+			}
+			if (passBytes == 0) {
+				break;
+			}
 		}
 	}
 
-	private void flushStreamWrites(Connection conn, DataStream stream) {
+	private int flushStreamWrites(Connection conn, DataStream stream, int maxWriteBytes) {
 		if (stream.flushingWrites) {
-			return;
+			return 0;
 		}
 		stream.flushingWrites = true;
 		boolean acceptedAny = false;
+		boolean hitQuantum = false;
+		int bytesWritten = 0;
 		try {
 			while (!disposed && !stream.pendingWrites.isEmpty() && stream.writeError == null) {
 				DataStream.PendingWrite entry = stream.pendingWrites.peek();
@@ -1657,9 +1945,43 @@ public final class DataChannel implements AutoCloseable {
 					break;
 				}
 				int remaining = entry.data.length - entry.offset;
-				int chunkLen = Math.min(remaining, streamScratchBuf.capacity());
-				boolean sendFin = entry.fin && (entry.offset + chunkLen == entry.data.length);
+				int chunkLen;
+				if (remaining == 0) {
+					// Zero-byte write / FIN does not consume data flow-control capacity or write quantum.
+					chunkLen = 0;
+				} else {
+					if (bytesWritten >= maxWriteBytes) {
+						hitQuantum = true;
+						break;
+					}
+					long capacity;
+					try {
+						capacity = conn.streamCapacity(stream.getId());
+					} catch (QuicheException e) {
+						if (e.error() == QuicheError.STREAM_STOPPED || e.error() == QuicheError.STREAM_RESET) {
+							failWriteFromStreamProbe(conn, stream, e);
+							break;
+						} else if (e.error() == QuicheError.INVALID_STREAM_STATE) {
+							// Stream may not yet be materialized or may already be finished; let streamSend decide.
+							capacity = remaining;
+						} else {
+							stream.failWrite(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
+									"Stream write capacity check failed: " + e.getMessage(), e));
+							break;
+						}
+					}
+					if (capacity <= 0L) {
+						if (armStreamWriteWatermark(conn, stream, remaining)) {
+							continue;
+						}
+						break;
+					}
+					int budget = maxWriteBytes - bytesWritten;
+					chunkLen = (int) Math.min(Math.min(remaining, capacity),
+							Math.min(streamScratchBuf.capacity(), budget));
+				}
 
+				boolean sendFin = entry.fin && (entry.offset + chunkLen == entry.data.length);
 				streamScratchBuf.clear();
 				if (chunkLen > 0) {
 					streamScratchBuf.put(entry.data, entry.offset, chunkLen);
@@ -1670,28 +1992,20 @@ public final class DataChannel implements AutoCloseable {
 				try {
 					written = conn.streamSend(stream.getId(), streamScratchBuf, sendFin);
 				} catch (QuicheException e) {
-					if (e.error() == QuicheError.STREAM_STOPPED || e.error() == QuicheError.STREAM_RESET) {
-						stream.failWrite(new ChannelException(ChannelException.ErrorCode.STREAM_RESET,
-								e.streamErrorCode(), "Stream " + stream.getId() + " stopped by peer", e));
-					} else {
-						stream.failWrite(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
-								"Stream write failed: " + e.getMessage(), e));
-					}
+					failWriteFromQuicheException(stream, e);
 					break;
 				}
 
 				if (written < 0) {
-					// QUIC flow-control window is full; request peer window update and wait for ACKs.
-					try {
-						conn.streamWritable(stream.getId(), 1);
-					} catch (QuicheException ignored) {
-						// Stream state may not accept watermark query yet; we also re-flush on every recv.
+					if (remaining > 0) {
+						armStreamWriteWatermark(conn, stream, remaining);
 					}
 					break;
 				}
 
 				entry.offset += written;
 				if (written > 0) {
+					bytesWritten += written;
 					stream.recordWriteBytesAccepted(written);
 					acceptedAny = true;
 				}
@@ -1702,6 +2016,7 @@ public final class DataChannel implements AutoCloseable {
 					stream.pendingWrites.poll();
 					if (stream.pendingWrites.isEmpty()) {
 						streamsWithPendingWrites.remove(stream.getId());
+						readyWriteStreams.remove(stream.getId());
 					}
 					maybeEvictStream(stream);
 					entry.promise.tryComplete();
@@ -1712,6 +2027,9 @@ public final class DataChannel implements AutoCloseable {
 			}
 			if (stream.pendingWrites.isEmpty() || stream.writeError != null) {
 				streamsWithPendingWrites.remove(stream.getId());
+				readyWriteStreams.remove(stream.getId());
+			} else if (hitQuantum) {
+				readyWriteStreams.add(stream.getId());
 			}
 			maybeEvictStream(stream);
 		} finally {
@@ -1720,73 +2038,140 @@ public final class DataChannel implements AutoCloseable {
 		if (acceptedAny && !disposed && stream.writeError == null) {
 			context.defer(stream::maybeNotifyDrain);
 		}
+		return bytesWritten;
+	}
+
+	private boolean armStreamWriteWatermark(Connection conn, DataStream stream, int remaining) {
+		long watermark = Math.max(1L, Math.min(remaining, streamWriteWatermark));
+		try {
+			if (conn.streamWritable(stream.getId(), watermark)) {
+				// Capacity already meets watermark; verify before retrying to avoid spinning.
+				return conn.streamCapacity(stream.getId()) > 0L;
+			}
+			return false;
+		} catch (QuicheException e) {
+			if (e.error() == QuicheError.STREAM_STOPPED || e.error() == QuicheError.STREAM_RESET) {
+				failWriteFromStreamProbe(conn, stream, e);
+			}
+			return false;
+		}
+	}
+
+	private void failWriteFromStreamProbe(Connection conn, DataStream stream, QuicheException capacityError) {
+		// streamCapacity()/streamWritable() do not carry the peer's STOP_SENDING application error
+		// code; probe streamSend() with an empty buffer to surface the exact peer code.
+		streamScratchBuf.clear();
+		streamScratchBuf.flip();
+		try {
+			conn.streamSend(stream.getId(), streamScratchBuf, false);
+		} catch (QuicheException e) {
+			failWriteFromQuicheException(stream, e);
+			return;
+		}
+		failWriteFromQuicheException(stream, capacityError);
+	}
+
+	private void failWriteFromQuicheException(DataStream stream, QuicheException e) {
+		if (e.error() == QuicheError.STREAM_STOPPED || e.error() == QuicheError.STREAM_RESET) {
+			stream.failWrite(new ChannelException(ChannelException.ErrorCode.STREAM_RESET,
+					e.streamErrorCode(), "Stream " + stream.getId() + " stopped by peer", e));
+		} else {
+			stream.failWrite(new ChannelException(ChannelException.ErrorCode.QUIC_ERROR,
+					"Stream write failed: " + e.getMessage(), e));
+		}
 	}
 
 	boolean maybeEvictStream(DataStream stream) {
 		if (stream.isFullyTerminated()) {
 			boolean removed = streams.remove(stream.getId(), stream);
 			streamsWithPendingWrites.remove(stream.getId());
+			readyWriteStreams.remove(stream.getId());
 			return removed;
 		}
 		return false;
 	}
 
-	private void driveQuicSend() {
+	private boolean driveQuicSend() {
 		Connection conn = quicConn;
 		IceAgent agent = iceAgent;
 		if (conn == null || agent == null || disposed) {
-			return;
+			return false;
 		}
 		if (conn.isDraining() || conn.isClosed()) {
 			scheduleQuicTimer(conn);
-			return;
+			return true;
 		}
 
 		long now = nowNanos();
-		while (!disposed) {
-			quicTxBuf.clear();
-			SendInfo sendInfo;
-			try {
-				sendInfo = conn.send(quicTxBuf);
-			} catch (QuicheException e) {
-				handleQuicFailure(e);
-				return;
-			}
-			if (sendInfo == null) {
-				break;
-			}
-			quicTxBuf.flip();
-			iceTxBuf.clear();
-			try {
-				TransmitInfo txInfo = agent.sendData(iceStreamId, iceComponentId, quicTxBuf, iceTxBuf, now);
-				sendWirePacket(txInfo, iceTxBuf);
-			} catch (IceException e) {
-				if (e.error() == IceError.RESOURCE_NOT_FOUND) {
-					// Selected pair temporarily unavailable; QUIC will retransmit via its PTO timer.
-					log.debug("ICE selected pair unavailable during QUIC send; deferring to QUIC retransmission");
+		beginUdpFlushBatch();
+		try {
+			while (!disposed) {
+				quicTxBuf.clear();
+				SendInfo sendInfo;
+				try {
+					sendInfo = conn.send(quicTxBuf);
+				} catch (QuicheException e) {
+					handleQuicFailure(e);
+					return false;
+				}
+				if (sendInfo == null) {
 					break;
 				}
-				log.warn("ICE sendData failed: {}", e.getMessage());
-				break;
+				quicTxBuf.flip();
+				iceTxBuf.clear();
+				try {
+					TransmitInfo txInfo = agent.sendData(iceStreamId, iceComponentId, quicTxBuf, iceTxBuf, now);
+					sendWirePacket(txInfo, iceTxBuf);
+				} catch (IceException e) {
+					if (e.error() == IceError.RESOURCE_NOT_FOUND) {
+						// Selected pair temporarily unavailable; QUIC will retransmit via its PTO timer.
+						log.debug("ICE selected pair unavailable during QUIC send; deferring to QUIC retransmission");
+						break;
+					}
+					log.warn("ICE sendData failed: {}", e.getMessage());
+					break;
+				}
 			}
+		} finally {
+			endUdpFlushBatch();
 		}
 
-		scheduleQuicTimer(conn);
+		scheduleQuicTimer(conn, false);
+		return false;
+	}
+
+	private void cancelQuicTimer() {
+		cancelTimer(quicTimerId);
+		quicTimerId = -1L;
+		quicTimerDeadlineNanos = Long.MIN_VALUE;
 	}
 
 	private void scheduleQuicTimer(Connection conn) {
-		cancelTimer(quicTimerId);
-		quicTimerId = -1L;
-		if (disposed || conn.isClosed()) {
+		scheduleQuicTimer(conn, true);
+	}
+
+	private void scheduleQuicTimer(Connection conn, boolean checkClosed) {
+		if (disposed || (checkClosed && conn.isClosed())) {
+			cancelQuicTimer();
 			return;
 		}
 		long timeoutMs = conn.timeoutAsMillis();
 		if (timeoutMs < 0) {
+			cancelQuicTimer();
 			return;
 		}
 		long delayMs = Math.max(1L, timeoutMs);
+		long desiredDeadline = MonotonicClock.elapsedNanos() + TimeUnit.MILLISECONDS.toNanos(delayMs);
+		if (quicTimerId != -1L && quicTimerDeadlineNanos <= desiredDeadline) {
+			// Preserve an already-armed earlier deadline instead of churning the timer wheel
+			// on every packet while deadlines slide forward.
+			return;
+		}
+		cancelQuicTimer();
+		quicTimerDeadlineNanos = desiredDeadline;
 		quicTimerId = context.setTimer(delayMs, id -> {
 			quicTimerId = -1L;
+			quicTimerDeadlineNanos = Long.MIN_VALUE;
 			onQuicTimeout();
 		});
 	}
@@ -1802,8 +2187,9 @@ public final class DataChannel implements AutoCloseable {
 			handleQuicFailure(e);
 			return;
 		}
-		driveQuicSend();
-		checkQuicTerminalState(conn);
+		if (driveQuicSend()) {
+			checkQuicTerminalState(conn);
+		}
 	}
 
 	private void checkQuicTerminalState(Connection conn) {
@@ -1924,10 +2310,18 @@ public final class DataChannel implements AutoCloseable {
 				stream.localFinQueued = true;
 				stream.endFuture = promise.future();
 			}
+			boolean hadPending = !stream.pendingWrites.isEmpty();
 			stream.pendingWrites.add(new DataStream.PendingWrite(data, fin, promise));
 			streamsWithPendingWrites.add(stream.getId());
-			flushStreamWrites(conn, stream);
-			driveQuicSend();
+			if (!stream.flushingWrites && (!hadPending || readyWriteStreams.contains(stream.getId()))) {
+				readyWriteStreams.remove(stream.getId());
+				int quantum = (streamsWithPendingWrites.size() <= 1) ? Integer.MAX_VALUE : STREAM_WRITE_QUANTUM;
+				flushStreamWrites(conn, stream, quantum);
+				if (!readyWriteStreams.isEmpty() && !disposed && state == ChannelState.CONNECTED) {
+					flushAllPendingWrites(conn);
+				}
+				driveQuicSend();
+			}
 		});
 
 		return promise.future();
@@ -1963,6 +2357,7 @@ public final class DataChannel implements AutoCloseable {
 				driveQuicSend();
 			}
 			streamsWithPendingWrites.remove(stream.getId());
+			readyWriteStreams.remove(stream.getId());
 			stream.failAll(new ChannelException(ChannelException.ErrorCode.STREAM_RESET, errorCode,
 					"Stream " + stream.getId() + " reset locally (code=" + errorCode + ")", null));
 			maybeEvictStream(stream);
@@ -2021,8 +2416,7 @@ public final class DataChannel implements AutoCloseable {
 		connectTimerId = -1L;
 		cancelTimer(keepaliveTimerId);
 		keepaliveTimerId = -1L;
-		cancelTimer(quicTimerId);
-		quicTimerId = -1L;
+		cancelQuicTimer();
 
 		Connection conn = quicConn;
 		if (conn != null && !conn.isClosed() && !conn.isDraining()) {
@@ -2092,8 +2486,7 @@ public final class DataChannel implements AutoCloseable {
 
 		cancelTimer(iceTimerId);
 		iceTimerId = -1L;
-		cancelTimer(quicTimerId);
-		quicTimerId = -1L;
+		cancelQuicTimer();
 		cancelTimer(connectTimerId);
 		connectTimerId = -1L;
 		cancelTimer(keepaliveTimerId);
@@ -2128,8 +2521,14 @@ public final class DataChannel implements AutoCloseable {
 			}
 		}
 
-		for (DatagramSocket sock : udpSockets.values()) {
-			sock.close();
+		pendingUdpFlushChannel = null;
+		if (pendingUdpFlushExtra != null) {
+			pendingUdpFlushExtra.clear();
+		}
+		udpPendingFlushPackets = 0;
+		for (DatagramChannel ch : udpSockets.values()) {
+			ch.flush();
+			ch.close();
 		}
 		udpSockets.clear();
 
@@ -2155,6 +2554,7 @@ public final class DataChannel implements AutoCloseable {
 		List<DataStream> remainingStreams = new ArrayList<>(streams.values());
 		streams.clear();
 		streamsWithPendingWrites.clear();
+		readyWriteStreams.clear();
 		for (DataStream stream : remainingStreams) {
 			stream.failAll(streamCloseErr);
 		}
@@ -2285,6 +2685,14 @@ public final class DataChannel implements AutoCloseable {
 		return addr;
 	}
 
+	private static InetSocketAddress normalizeSocketAddress(InetSocketAddress addr) {
+		InetAddress ip = addr.getAddress();
+		if (ip instanceof Inet6Address ipv6 && ipv6.getScopeId() != 0) {
+			return new InetSocketAddress(stripScopeId(ipv6), addr.getPort());
+		}
+		return addr;
+	}
+
 	private static InetSocketAddress toInetSocketAddress(SocketAddress addr) {
 		try {
 			String host = addr.hostAddress() != null ? addr.hostAddress() : addr.host();
@@ -2329,6 +2737,56 @@ public final class DataChannel implements AutoCloseable {
 		NetworkDiscovery(List<InetAddress> hostIps, List<ResolvedIceServer> servers) {
 			this.hostIps = hostIps;
 			this.servers = servers;
+		}
+	}
+
+	private final class UdpChannelHandler extends ChannelInboundHandlerAdapter {
+		@Nullable InetSocketAddress localAddr;
+
+		@Override
+		public void channelRead(ChannelHandlerContext ctx, Object msg) {
+			if (!(msg instanceof DatagramPacket pkt)) {
+				ReferenceCountUtil.release(msg);
+				return;
+			}
+			try {
+				InetSocketAddress local = localAddr;
+				if (local == null || disposed) {
+					return;
+				}
+				ContextInternal prev = ctxInternal.beginDispatch();
+				try {
+					onUdpDatagram(local, pkt);
+				} catch (Throwable t) {
+					ctxInternal.reportException(t);
+				} finally {
+					ctxInternal.endDispatch(prev);
+				}
+			} finally {
+				pkt.release();
+			}
+		}
+
+		@Override
+		public void channelReadComplete(ChannelHandlerContext ctx) {
+			if (!udpBatchFedQuic || disposed) {
+				udpBatchFedQuic = false;
+				return;
+			}
+			udpBatchFedQuic = false;
+			ContextInternal prev = ctxInternal.beginDispatch();
+			try {
+				driveQuicAfterRecv();
+			} catch (Throwable t) {
+				ctxInternal.reportException(t);
+			} finally {
+				ctxInternal.endDispatch(prev);
+			}
+		}
+
+		@Override
+		public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+			log.debug("UDP socket error on {}: {}", localAddr, cause.getMessage());
 		}
 	}
 
