@@ -87,10 +87,11 @@ import io.bosonnetwork.ice.LocalSocket;
 import io.bosonnetwork.ice.PendingPacket;
 import io.bosonnetwork.ice.PollEvent;
 import io.bosonnetwork.ice.PollEventType;
-import io.bosonnetwork.ice.RecvResult;
+import io.bosonnetwork.ice.RecvOutcome;
 import io.bosonnetwork.ice.SelectedPair;
 import io.bosonnetwork.ice.StunServer;
 import io.bosonnetwork.ice.TransmitInfo;
+import io.bosonnetwork.ice.TransmitRoute;
 import io.bosonnetwork.ice.TransportType;
 import io.bosonnetwork.ice.TurnServer;
 import io.bosonnetwork.quiche.Config;
@@ -103,8 +104,6 @@ import io.bosonnetwork.quiche.PeerVerifyMode;
 import io.bosonnetwork.quiche.Quiche;
 import io.bosonnetwork.quiche.QuicheError;
 import io.bosonnetwork.quiche.QuicheException;
-import io.bosonnetwork.quiche.RecvInfo;
-import io.bosonnetwork.quiche.SendInfo;
 import io.bosonnetwork.quiche.Shutdown;
 import io.bosonnetwork.quiche.Stats;
 import io.bosonnetwork.quiche.StreamResult;
@@ -143,6 +142,7 @@ public final class DataChannel implements AutoCloseable {
 	private static final long SIGNALING_CLOSE_TIMEOUT_MS = 5_000L;
 	private static final int MAX_EARLY_QUIC_PACKETS = 16;
 	private static final int UDP_RECV_BUFFER_CAPACITY = 2048;
+	private static final int UDP_TX_FRAMING_HEADROOM = 128;
 	private static final int UDP_MAX_MESSAGES_PER_READ = 64;
 	private static final int UDP_FLUSH_BATCH_SIZE = 64;
 	private static final int UDP_SO_RCVBUF_BYTES = 2 * 1024 * 1024;
@@ -177,14 +177,17 @@ public final class DataChannel implements AutoCloseable {
 	private final @Nullable Consumer<DataChannel> onTerminateCallback;
 	private final long startNanos;
 
-	// Reusable direct ByteBuffers owned exclusively by this channel's context.
+	// Reusable direct ByteBuffers and JNI route/outcome holders owned exclusively by this channel's context.
 	private final ByteBuffer iceTxBuf = ByteBuffer.allocateDirect(4096);
 	private final ByteBuffer iceRxBuf = ByteBuffer.allocateDirect(65536);
 	private final ByteBuffer iceDataBuf = ByteBuffer.allocateDirect(4096);
 	private final ByteBuffer quicTxBuf = ByteBuffer.allocateDirect(2048);
 	private final ByteBuffer streamScratchBuf = ByteBuffer.allocateDirect(65536);
 
-	private final RecvInfo quicRecvInfo;
+	private final RecvOutcome iceRecvOutcome = new RecvOutcome();
+	private final TransmitRoute iceTxRoute = new TransmitRoute();
+	private @Nullable InetSocketAddress cachedUdpTxFrom;
+	private @Nullable DatagramChannel cachedUdpTxChannel;
 
 	// Mutable state owned exclusively by context (volatile where read from external threads).
 	private volatile ChannelState state = ChannelState.NEW;
@@ -292,9 +295,6 @@ public final class DataChannel implements AutoCloseable {
 		// Answerer acts as QUIC Client (stream IDs 0, 4, ... / 2, 6, ...).
 		this.nextLocalBidiStreamId = offerer ? 1L : 0L;
 		this.nextLocalUniStreamId = offerer ? 3L : 2L;
-		this.quicRecvInfo = offerer
-				? new RecvInfo(VIRTUAL_CLIENT_ADDR, VIRTUAL_SERVER_ADDR)
-				: new RecvInfo(VIRTUAL_SERVER_ADDR, VIRTUAL_CLIENT_ADDR);
 	}
 
 	// ---- Public accessors -----------------------------------------------------------------------
@@ -1336,6 +1336,10 @@ public final class DataChannel implements AutoCloseable {
 		} else if (transport == TransportType.UDP && from != null) {
 			DatagramChannel ch = udpSockets.remove(from);
 			if (ch != null) {
+				if (cachedUdpTxChannel == ch) {
+					cachedUdpTxChannel = null;
+					cachedUdpTxFrom = null;
+				}
 				if (pendingUdpFlushChannel == ch) {
 					pendingUdpFlushChannel = null;
 				}
@@ -1380,47 +1384,85 @@ public final class DataChannel implements AutoCloseable {
 		udpPendingFlushPackets = 0;
 	}
 
+	private @Nullable DatagramChannel resolveCachedUdpTxChannel() {
+		if (iceTxRoute.transport() != TransportType.UDP) {
+			return null;
+		}
+		DatagramChannel ch = cachedUdpTxChannel;
+		if (ch != null && ch.isActive()) {
+			return ch;
+		}
+		InetSocketAddress from = iceTxRoute.from();
+		return from != null ? resolveUdpTxChannel(from) : null;
+	}
+
+	private @Nullable DatagramChannel resolveUdpTxChannel(InetSocketAddress from) {
+		DatagramChannel cached = cachedUdpTxChannel;
+		if (from == cachedUdpTxFrom && cached != null && cached.isActive()) {
+			return cached;
+		}
+		DatagramChannel ch = udpSockets.get(from);
+		if (ch != null && ch.isActive()) {
+			cachedUdpTxFrom = from;
+			cachedUdpTxChannel = ch;
+			return ch;
+		}
+		if (from.equals(cachedUdpTxFrom)) {
+			cachedUdpTxFrom = null;
+			cachedUdpTxChannel = null;
+		}
+		return null;
+	}
+
+	private void enqueueUdpPacket(DatagramChannel ch, ByteBuf outBuf, InetSocketAddress to) {
+		ch.write(new DatagramPacket(outBuf, to), ch.voidPromise());
+		if (udpFlushBatchDepth > 0) {
+			if (pendingUdpFlushChannel == null) {
+				pendingUdpFlushChannel = ch;
+			} else if (pendingUdpFlushChannel != ch) {
+				if (pendingUdpFlushExtra == null) {
+					pendingUdpFlushExtra = new ArrayList<>(4);
+				}
+				if (!pendingUdpFlushExtra.contains(ch)) {
+					pendingUdpFlushExtra.add(ch);
+				}
+			}
+			if (++udpPendingFlushPackets >= UDP_FLUSH_BATCH_SIZE) {
+				flushPendingUdpChannels();
+			}
+		} else {
+			ch.flush();
+		}
+	}
+
 	private void sendWirePacket(TransmitInfo info, ByteBuffer buf) {
-		int len = info.length();
+		sendWirePacket(info.transport(), info.from(), info.to(), info.length(), buf);
+	}
+
+	private void sendWirePacket(TransportType transport, InetSocketAddress from, InetSocketAddress to,
+			int len, ByteBuffer buf) {
 		if (len <= 0) {
 			return;
 		}
 		buf.flip();
 
-		if (info.transport() == TransportType.UDP) {
-			DatagramChannel ch = udpSockets.get(info.from());
-			if (ch != null && ch.isActive()) {
+		if (transport == TransportType.UDP) {
+			DatagramChannel ch = resolveUdpTxChannel(from);
+			if (ch != null) {
 				ByteBuf outBuf = ch.alloc().directBuffer(len, len);
 				outBuf.writeBytes(buf);
-				ch.write(new DatagramPacket(outBuf, info.to()), ch.voidPromise());
-				if (udpFlushBatchDepth > 0) {
-					if (pendingUdpFlushChannel == null) {
-						pendingUdpFlushChannel = ch;
-					} else if (pendingUdpFlushChannel != ch) {
-						if (pendingUdpFlushExtra == null) {
-							pendingUdpFlushExtra = new ArrayList<>(4);
-						}
-						if (!pendingUdpFlushExtra.contains(ch)) {
-							pendingUdpFlushExtra.add(ch);
-						}
-					}
-					if (++udpPendingFlushPackets >= UDP_FLUSH_BATCH_SIZE) {
-						flushPendingUdpChannels();
-					}
-				} else {
-					ch.flush();
-				}
+				enqueueUdpPacket(ch, outBuf, to);
 			} else {
-				log.debug("No UDP socket bound for {}", info.from());
+				log.debug("No UDP socket bound for {}", from);
 			}
-		} else if (info.transport() == TransportType.TCP) {
+		} else if (transport == TransportType.TCP) {
 			byte[] bytes = new byte[len];
 			buf.get(bytes);
-			NetSocket sock = tcpSockets.get(new SocketTuple(info.from(), info.to()));
+			NetSocket sock = tcpSockets.get(new SocketTuple(from, to));
 			if (sock != null) {
 				sock.write(Buffer.buffer(bytes));
 			} else {
-				log.debug("No TCP socket connected for {} -> {}", info.from(), info.to());
+				log.debug("No TCP socket connected for {} -> {}", from, to);
 			}
 		}
 	}
@@ -1446,7 +1488,7 @@ public final class DataChannel implements AutoCloseable {
 
 		InetSocketAddress from = normalizeSocketAddress(rawFrom);
 		ByteBuffer rxBuf;
-		if (content.isDirect() && content.nioBufferCount() == 1) {
+		if (content.isDirect() && !content.isReadOnly() && content.nioBufferCount() == 1) {
 			rxBuf = content.internalNioBuffer(content.readerIndex(), len);
 		} else {
 			iceRxBuf.clear();
@@ -1457,20 +1499,30 @@ public final class DataChannel implements AutoCloseable {
 		}
 
 		iceDataBuf.clear();
-		RecvResult result;
 		try {
-			result = agent.handleRecv(iceStreamId, iceComponentId, TransportType.UDP,
-					from, local, rxBuf, iceDataBuf, nowNanos());
+			agent.handleRecv(iceStreamId, iceComponentId, TransportType.UDP,
+					from, local, rxBuf, iceDataBuf, nowNanos(), iceRecvOutcome);
 		} catch (IceException e) {
 			log.debug("ICE handleRecv error: {}", e.getMessage());
 			return;
 		}
 
-		if (result.dataLength() > 0) {
-			iceDataBuf.flip();
-			udpBatchFedQuic |= handleIncomingQuicPacket(iceDataBuf);
+		int dataLen = iceRecvOutcome.dataLength();
+		boolean inPlace = iceRecvOutcome.isInPlace();
+		int dataOff = iceRecvOutcome.dataOffset();
+		boolean hasMore = iceRecvOutcome.hasMoreData();
+		boolean handledAsIce = iceRecvOutcome.handledAsIce();
+
+		if (dataLen > 0) {
+			if (inPlace) {
+				rxBuf.limit(dataOff + dataLen).position(dataOff);
+				udpBatchFedQuic |= handleIncomingQuicPacket(rxBuf);
+			} else {
+				iceDataBuf.flip();
+				udpBatchFedQuic |= handleIncomingQuicPacket(iceDataBuf);
+			}
 		}
-		if (result.hasMoreData()) {
+		if (hasMore) {
 			while (!disposed) {
 				iceDataBuf.clear();
 				PendingPacket pending;
@@ -1487,9 +1539,9 @@ public final class DataChannel implements AutoCloseable {
 				udpBatchFedQuic |= handleIncomingQuicPacket(iceDataBuf);
 			}
 		}
-		if (result.handledAsIce() && !disposed) {
+		if (handledAsIce && !disposed) {
 			// Process ICE state transitions (e.g. candidate pair selection) immediately after
-			// consuming iceDataBuf so subsequent QUIC packets in the same burst see updated state.
+			// consuming payload bytes so subsequent QUIC packets in the same burst see updated state.
 			driveIce();
 		}
 	}
@@ -1520,20 +1572,30 @@ public final class DataChannel implements AutoCloseable {
 			iceDataBuf.clear();
 			offset += chunk;
 
-			RecvResult result;
 			try {
-				result = agent.handleRecv(iceStreamId, iceComponentId, transport,
-						from, local, iceRxBuf, iceDataBuf, nowNanos());
+				agent.handleRecv(iceStreamId, iceComponentId, transport,
+						from, local, iceRxBuf, iceDataBuf, nowNanos(), iceRecvOutcome);
 			} catch (IceException e) {
 				log.debug("ICE handleRecv error: {}", e.getMessage());
 				break;
 			}
 
-			if (result.dataLength() > 0) {
-				iceDataBuf.flip();
-				fedQuic |= handleIncomingQuicPacket(iceDataBuf);
+			int dataLen = iceRecvOutcome.dataLength();
+			boolean inPlace = iceRecvOutcome.isInPlace();
+			int dataOff = iceRecvOutcome.dataOffset();
+			boolean hasMore = iceRecvOutcome.hasMoreData();
+			boolean handledAsIce = iceRecvOutcome.handledAsIce();
+
+			if (dataLen > 0) {
+				if (inPlace) {
+					iceRxBuf.limit(dataOff + dataLen).position(dataOff);
+					fedQuic |= handleIncomingQuicPacket(iceRxBuf);
+				} else {
+					iceDataBuf.flip();
+					fedQuic |= handleIncomingQuicPacket(iceDataBuf);
+				}
 			}
-			if (result.hasMoreData()) {
+			if (hasMore) {
 				while (!disposed) {
 					iceDataBuf.clear();
 					PendingPacket pending;
@@ -1550,7 +1612,7 @@ public final class DataChannel implements AutoCloseable {
 					fedQuic |= handleIncomingQuicPacket(iceDataBuf);
 				}
 			}
-			anyIceHandled |= result.handledAsIce();
+			anyIceHandled |= handledAsIce;
 		}
 
 		if (anyIceHandled && !disposed) {
@@ -1648,7 +1710,7 @@ public final class DataChannel implements AutoCloseable {
 
 		try {
 			while (pkt.hasRemaining()) {
-				int consumed = conn.recv(pkt, quicRecvInfo);
+				int consumed = conn.recv(pkt);
 				if (consumed < 0) {
 					break;
 				}
@@ -2091,6 +2153,28 @@ public final class DataChannel implements AutoCloseable {
 		return false;
 	}
 
+	private boolean sendQuicPacketViaScratchBuf(IceAgent agent, ByteBuffer quicPayload, long now) {
+		iceTxBuf.clear();
+		try {
+			int wireLen = agent.sendData(iceStreamId, iceComponentId, quicPayload, iceTxBuf, now, iceTxRoute);
+			TransportType transport = iceTxRoute.transport();
+			InetSocketAddress from = iceTxRoute.from();
+			InetSocketAddress to = iceTxRoute.to();
+			if (wireLen > 0 && transport != null && from != null && to != null) {
+				sendWirePacket(transport, from, to, wireLen, iceTxBuf);
+			}
+			return true;
+		} catch (IceException e) {
+			if (e.error() == IceError.RESOURCE_NOT_FOUND) {
+				// Selected pair temporarily unavailable; QUIC will retransmit via its PTO timer.
+				log.debug("ICE selected pair unavailable during QUIC send; deferring to QUIC retransmission");
+				return false;
+			}
+			log.warn("ICE sendData failed: {}", e.getMessage());
+			return false;
+		}
+	}
+
 	private boolean driveQuicSend() {
 		Connection conn = quicConn;
 		IceAgent agent = iceAgent;
@@ -2107,28 +2191,80 @@ public final class DataChannel implements AutoCloseable {
 		try {
 			while (!disposed) {
 				quicTxBuf.clear();
-				SendInfo sendInfo;
+				int quicLen;
 				try {
-					sendInfo = conn.send(quicTxBuf);
+					quicLen = conn.sendPacket(quicTxBuf);
 				} catch (QuicheException e) {
 					handleQuicFailure(e);
 					return false;
 				}
-				if (sendInfo == null) {
+				if (quicLen < 0) {
 					break;
 				}
 				quicTxBuf.flip();
-				iceTxBuf.clear();
-				try {
-					TransmitInfo txInfo = agent.sendData(iceStreamId, iceComponentId, quicTxBuf, iceTxBuf, now);
-					sendWirePacket(txInfo, iceTxBuf);
-				} catch (IceException e) {
-					if (e.error() == IceError.RESOURCE_NOT_FOUND) {
-						// Selected pair temporarily unavailable; QUIC will retransmit via its PTO timer.
-						log.debug("ICE selected pair unavailable during QUIC send; deferring to QUIC retransmission");
+
+				DatagramChannel udpCh = resolveCachedUdpTxChannel();
+				if (udpCh != null) {
+					int cap = quicLen + UDP_TX_FRAMING_HEADROOM;
+					ByteBuf outBuf = udpCh.alloc().directBuffer(cap, cap);
+					boolean transferred = false;
+					try {
+						if (outBuf.nioBufferCount() != 1) {
+							outBuf.release();
+							transferred = true;
+							if (!sendQuicPacketViaScratchBuf(agent, quicTxBuf, now)) {
+								break;
+							}
+							continue;
+						}
+						// Preserve Netty's slab slice position/limit; do not call clear() on internalNioBuffer.
+						ByteBuffer outNio = outBuf.internalNioBuffer(0, cap);
+						int wireLen = agent.sendData(iceStreamId, iceComponentId, quicTxBuf, outNio, now, iceTxRoute);
+						TransportType transport = iceTxRoute.transport();
+						InetSocketAddress from = iceTxRoute.from();
+						InetSocketAddress to = iceTxRoute.to();
+						if (wireLen > 0 && transport != null && from != null && to != null) {
+							if (transport == TransportType.UDP) {
+								DatagramChannel actualCh = resolveUdpTxChannel(from);
+								if (actualCh != null && actualCh.isActive()) {
+									outBuf.writerIndex(wireLen);
+									enqueueUdpPacket(actualCh, outBuf, to);
+									transferred = true;
+								} else {
+									log.debug("No UDP socket bound for {}", from);
+								}
+							} else if (transport == TransportType.TCP) {
+								byte[] bytes = new byte[wireLen];
+								outBuf.getBytes(0, bytes);
+								NetSocket sock = tcpSockets.get(new SocketTuple(from, to));
+								if (sock != null) {
+									sock.write(Buffer.buffer(bytes));
+								} else {
+									log.debug("No TCP socket connected for {} -> {}", from, to);
+								}
+							}
+						}
+					} catch (IceException e) {
+						if (e.error() == IceError.BUFFER_TOO_SHORT) {
+							outBuf.release();
+							transferred = true;
+							if (!sendQuicPacketViaScratchBuf(agent, quicTxBuf, now)) {
+								break;
+							}
+							continue;
+						}
+						if (e.error() == IceError.RESOURCE_NOT_FOUND) {
+							log.debug("ICE selected pair unavailable during QUIC send; deferring to QUIC retransmission");
+							break;
+						}
+						log.warn("ICE sendData failed: {}", e.getMessage());
 						break;
+					} finally {
+						if (!transferred) {
+							outBuf.release();
+						}
 					}
-					log.warn("ICE sendData failed: {}", e.getMessage());
+				} else if (!sendQuicPacketViaScratchBuf(agent, quicTxBuf, now)) {
 					break;
 				}
 			}
@@ -2521,6 +2657,9 @@ public final class DataChannel implements AutoCloseable {
 			}
 		}
 
+		cachedUdpTxChannel = null;
+		cachedUdpTxFrom = null;
+		iceTxRoute.reset();
 		pendingUdpFlushChannel = null;
 		if (pendingUdpFlushExtra != null) {
 			pendingUdpFlushExtra.clear();
