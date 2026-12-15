@@ -3237,6 +3237,189 @@ class DataChannelIntegrationTest {
 		}
 	}
 
+	@Test
+	void parkedStreamWakesWhenAvailableCapacityIsBelowFourKiB() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		InMemorySignalingBus bus = newBus();
+
+		// 64 KiB connection window and 16 KiB per-stream window: previously armed a 4 KiB
+		// stream write watermark (min(4096, 16 KiB / 4) = 4096), which stalled a parked stream
+		// whenever usable send capacity recovered to a positive value below 4 KiB (such as
+		// CUBIC's 2,400-byte minimum CWND or a connection window with 2 KiB remaining).
+		DataChannelConfig config = DataChannelConfig.builder()
+				.connectTimeout(Duration.ofSeconds(15))
+				.initialMaxData(64 * 1024L)
+				.initialMaxStreamData(16 * 1024L)
+				.streamReadBufferBytes(64 * 1024)
+				.bindAddresses(List.of(localNonLoopbackIpv4()))
+				.build();
+
+		Map<Long, DataStream> bobStreams = new ConcurrentHashMap<>();
+		CountDownLatch fourStreamsOpened = new CountDownLatch(4);
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
+				.userId(alice.getId())
+				.deviceIdentity(alice)
+				.config(config)
+				.build();
+			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
+					.userId(bob.getId())
+					.deviceIdentity(bob)
+					.config(config)
+					.incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {
+						@Override
+						public void onStream(DataChannel channel, DataStream stream) {
+							stream.pause();
+							bobStreams.put(stream.getId(), stream);
+							fourStreamsOpened.countDown();
+						}
+					}))
+					.build()) {
+			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
+
+			// 1. Exhaust target stream's 16 KiB stream window and leave 16 KiB parked on Alice.
+			DataStream targetTx = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
+			byte[] targetPayload = new byte[32 * 1024];
+			new Random(404L).nextBytes(targetPayload);
+			Future<Void> targetEndFut = targetTx.end(Buffer.buffer(targetPayload));
+
+			// 2. Consume 46 KiB of the remaining 48 KiB connection MAX_DATA across 3 paused streams,
+			//    leaving exactly 2 KiB (2,048 B < 4,096 B) of connection send capacity.
+			DataStream filler1 = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
+			DataStream filler2 = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
+			DataStream filler3 = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
+			await(filler1.end(Buffer.buffer(new byte[16 * 1024])), 5, TimeUnit.SECONDS);
+			await(filler2.end(Buffer.buffer(new byte[16 * 1024])), 5, TimeUnit.SECONDS);
+			await(filler3.end(Buffer.buffer(new byte[14 * 1024])), 5, TimeUnit.SECONDS);
+
+			assertTrue(fourStreamsOpened.await(10, TimeUnit.SECONDS), "All 4 streams should arrive at Bob");
+			DataStream targetRx = bobStreams.get(targetTx.getId());
+			assertNotNull(targetRx);
+
+			// 3. Resume ONLY targetRx: Bob drains its initial 16 KiB and emits MAX_STREAM_DATA (+16 KiB),
+			//    while total connection consumption (16 KiB < 32 KiB) keeps connection MAX_DATA at 64 KiB.
+			//    Alice now has min(tx_cap=2048, stream_cap=16384) = 2048 B usable capacity on targetTx
+			//    and must wake targetTx to make progress beyond 16 KiB before fillers are resumed.
+			Buffer targetReceived = Buffer.buffer(targetPayload.length);
+			CountDownLatch progressedPastInitialWindow = new CountDownLatch(1);
+			CompletableFuture<byte[]> targetDone = new CompletableFuture<>();
+			targetRx.exceptionHandler(targetDone::completeExceptionally)
+					.endHandler(v -> targetDone.complete(targetReceived.getBytes()))
+					.handler(buf -> {
+						targetReceived.appendBuffer(buf);
+						if (targetReceived.length() > 16 * 1024) {
+							progressedPastInitialWindow.countDown();
+						}
+					});
+			targetRx.resume();
+
+			assertTrue(progressedPastInitialWindow.await(5, TimeUnit.SECONDS),
+					"Parked stream must wake and make progress when usable capacity (2 KiB) is positive");
+
+			// 4. Resume the 3 filler streams so connection MAX_DATA opens and targetTx finishes cleanly.
+			for (Map.Entry<Long, DataStream> entry : bobStreams.entrySet()) {
+				if (entry.getKey() != targetTx.getId()) {
+					entry.getValue().handler(buf -> {}).resume();
+				}
+			}
+
+			await(targetEndFut, 10, TimeUnit.SECONDS);
+			assertArrayEquals(targetPayload, targetDone.get(10, TimeUnit.SECONDS));
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void parkedStreamWakesWhenExactlyOneByteOfStreamCreditRemains() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		InMemorySignalingBus bus = newBus();
+
+		// Upstream quiche 0.30.1 Stream::is_writable() checks (off_back + send_lowat) < max_off
+		// (strict '<'). With send_lowat=1 and exactly 1 byte of stream credit remaining
+		// (16,383 of 16,384 sent), quiche omits the stream from streamWritableNext() even after
+		// connection MAX_DATA reopens. DataChannel must still deliver the final byte and FIN.
+		DataChannelConfig config = DataChannelConfig.builder()
+				.connectTimeout(Duration.ofSeconds(15))
+				.initialMaxData(64 * 1024L)
+				.initialMaxStreamData(16 * 1024L)
+				.streamReadBufferBytes(64 * 1024)
+				.bindAddresses(List.of(localNonLoopbackIpv4()))
+				.build();
+
+		Map<Long, DataStream> bobStreams = new ConcurrentHashMap<>();
+		CountDownLatch fiveStreamsOpened = new CountDownLatch(5);
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
+				.userId(alice.getId())
+				.deviceIdentity(alice)
+				.config(config)
+				.build();
+			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
+					.userId(bob.getId())
+					.deviceIdentity(bob)
+					.config(config)
+					.incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {
+						@Override
+						public void onStream(DataChannel channel, DataStream stream) {
+							stream.pause();
+							bobStreams.put(stream.getId(), stream);
+							fiveStreamsOpened.countDown();
+						}
+					}))
+					.build()) {
+			DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).get(15, TimeUnit.SECONDS);
+
+			// 1. Write 16,383 bytes on targetTx, leaving exactly 1 byte of its 16 KiB stream window.
+			DataStream targetTx = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
+			byte[] prefix = new byte[16 * 1024 - 1];
+			new Random(505L).nextBytes(prefix);
+			byte lastByte = 0x7f;
+			await(targetTx.write(Buffer.buffer(prefix)), 5, TimeUnit.SECONDS);
+
+			// 2. Exhaust the remaining 49,153 bytes of Bob's 64 KiB connection MAX_DATA across 4 paused streams.
+			DataStream filler1 = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
+			DataStream filler2 = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
+			DataStream filler3 = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
+			DataStream filler4 = aliceCh.openUnidirectionalStream().get(5, TimeUnit.SECONDS);
+			await(filler1.end(Buffer.buffer(new byte[16 * 1024])), 5, TimeUnit.SECONDS);
+			await(filler2.end(Buffer.buffer(new byte[16 * 1024])), 5, TimeUnit.SECONDS);
+			await(filler3.end(Buffer.buffer(new byte[16 * 1024])), 5, TimeUnit.SECONDS);
+			await(filler4.end(Buffer.buffer(new byte[1])), 5, TimeUnit.SECONDS);
+
+			assertTrue(fiveStreamsOpened.await(10, TimeUnit.SECONDS), "All 5 streams should arrive at Bob");
+
+			// 3. Queue the final 1 byte + FIN on targetTx while connection MAX_DATA is 0 and
+			//    targetTx has exactly 1 byte of stream credit left.
+			Future<Void> finalByteAndFin = targetTx.end(Buffer.buffer(new byte[]{lastByte}));
+
+			// 4. Resume ONLY the 4 fillers (keeping targetRx paused so Bob emits MAX_DATA, not MAX_STREAM_DATA).
+			//    Once connection credit reopens, Alice must accept the final byte and FIN on targetTx.
+			for (Map.Entry<Long, DataStream> entry : bobStreams.entrySet()) {
+				if (entry.getKey() != targetTx.getId()) {
+					entry.getValue().handler(buf -> {}).resume();
+				}
+			}
+
+			await(finalByteAndFin, 5, TimeUnit.SECONDS);
+
+			// 5. Resume targetRx and verify all 16,384 bytes + EOF arrived intact.
+			DataStream targetRx = bobStreams.get(targetTx.getId());
+			assertNotNull(targetRx);
+			CompletableFuture<byte[]> received = readAllStream(targetRx);
+			targetRx.resume();
+			byte[] got = received.get(10, TimeUnit.SECONDS);
+			byte[] expected = new byte[16 * 1024];
+			System.arraycopy(prefix, 0, expected, 0, prefix.length);
+			expected[expected.length - 1] = lastByte;
+			assertArrayEquals(expected, got);
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
 	// ---- Test helpers ---------------------------------------------------------------------------
 
 	private static void awaitManagerContext(DataChannelManager manager) throws InterruptedException {
