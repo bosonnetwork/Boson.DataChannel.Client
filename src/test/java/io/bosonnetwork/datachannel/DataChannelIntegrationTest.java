@@ -2938,6 +2938,109 @@ class DataChannelIntegrationTest {
 		}
 	}
 
+	@Test
+	void cancelledOpenSendsCloseBeforeReplacementOfferStarts() throws Exception {
+		CryptoIdentity alice = new CryptoIdentity();
+		CryptoIdentity bob = new CryptoIdentity();
+		InMemorySignalingBus bus = newBus();
+
+		SignalingChannel rawAliceSig = bus.endpoint(alice.getId());
+		List<SignalMessage> aliceSent = new CopyOnWriteArrayList<>();
+		CountDownLatch firstCloseStarted = new CountDownLatch(1);
+		CompletableFuture<Void> releaseFirstClose = new CompletableFuture<>();
+		AtomicReference<String> firstSessionId = new AtomicReference<>();
+
+		SignalingChannel gatedAliceSig = new SignalingChannel() {
+			@Override
+			public CompletableFuture<Void> send(Id remotePeerId, SignalMessage message) {
+				aliceSent.add(message);
+				if (message.getType() == SignalType.OFFER) {
+					firstSessionId.compareAndSet(null, message.getSessionId());
+				}
+				if (message.getType() == SignalType.CLOSE
+						&& Objects.equals(firstSessionId.get(), message.getSessionId())) {
+					firstCloseStarted.countDown();
+					return releaseFirstClose.thenCompose(ignored -> rawAliceSig.send(remotePeerId, message));
+				}
+				return rawAliceSig.send(remotePeerId, message);
+			}
+
+			@Override
+			public AutoCloseable onMessage(BiConsumer<Id, SignalMessage> listener) {
+				return rawAliceSig.onMessage(listener);
+			}
+		};
+
+		CountDownLatch firstOfferReceived = new CountDownLatch(1);
+		CountDownLatch firstOfferCancelled = new CountDownLatch(1);
+		AtomicInteger bobOffersSeen = new AtomicInteger();
+
+		try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, gatedAliceSig)
+				.userId(alice.getId())
+				.deviceIdentity(alice)
+				.config(loopbackConfig())
+				.build();
+			DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
+					.userId(bob.getId())
+					.deviceIdentity(bob)
+					.config(loopbackConfig())
+					.incomingOfferHandler(offer -> {
+						if (bobOffersSeen.incrementAndGet() == 1) {
+							offer.onCancelled(firstOfferCancelled::countDown);
+							firstOfferReceived.countDown();
+						} else {
+							offer.accept(new DataChannelListener() {});
+						}
+					})
+					.build()) {
+			CompletableFuture<DataChannel> open1 = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {});
+			assertTrue(firstOfferReceived.await(5, TimeUnit.SECONDS));
+
+			// Queue a replacement open immediately and cancel the first one.
+			CompletableFuture<DataChannel> open2 = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {});
+			assertTrue(open1.cancel(true));
+			assertTrue(firstCloseStarted.await(5, TimeUnit.SECONDS),
+					"Cancelling open1 must initiate signaling CLOSE(sid1)");
+
+			// While CLOSE(sid1) has not finished sending, peer slot must stay reserved so OFFER(sid2) cannot overtake it.
+			Thread.sleep(150);
+			awaitManagerContext(aliceMgr);
+			long distinctOffersSent = aliceSent.stream()
+					.filter(m -> m.getType() == SignalType.OFFER)
+					.map(SignalMessage::getSessionId)
+					.distinct()
+					.count();
+			assertEquals(1L, distinctOffersSent,
+					"Replacement OFFER must not start before cancellation CLOSE completes");
+
+			// Release CLOSE(sid1): Bob cancels offer1, Alice starts OFFER(sid2) strictly afterward, and open2 connects.
+			releaseFirstClose.complete(null);
+			assertTrue(firstOfferCancelled.await(5, TimeUnit.SECONDS),
+					"Receiver must observe cancellation of offer1 before offer2");
+			DataChannel ch2 = open2.get(15, TimeUnit.SECONDS);
+			assertEquals(ChannelState.CONNECTED, ch2.getState());
+
+			int firstCloseIdx = -1;
+			int secondOfferIdx = -1;
+			for (int i = 0; i < aliceSent.size(); i++) {
+				SignalMessage m = aliceSent.get(i);
+				if (firstCloseIdx < 0 && m.getType() == SignalType.CLOSE
+						&& Objects.equals(firstSessionId.get(), m.getSessionId())) {
+					firstCloseIdx = i;
+				}
+				if (secondOfferIdx < 0 && m.getType() == SignalType.OFFER
+						&& !Objects.equals(firstSessionId.get(), m.getSessionId())) {
+					secondOfferIdx = i;
+				}
+			}
+			assertTrue(firstCloseIdx >= 0 && secondOfferIdx > firstCloseIdx,
+					"CLOSE(sid1) must be sent strictly before replacement OFFER(sid2)");
+
+			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
 	// ---- Test helpers ---------------------------------------------------------------------------
 
 	private static void awaitManagerContext(DataChannelManager manager) throws InterruptedException {
