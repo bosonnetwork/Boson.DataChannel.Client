@@ -26,8 +26,11 @@
         <!-- Build-time null checking is enabled by the `.nullaway` marker file in this module root
              (see the `nullaway` profile in boson-parent); this narrows the checked packages. -->
         <nullaway.annotatedPackages>io.bosonnetwork.datachannel</nullaway.annotatedPackages>
-        <!-- Exclude @Tag("stress") tests from default builds; opt in via `-Pstress` or `-DexcludedGroups=`. -->
-        <excludedGroups>stress</excludedGroups>
+        <!-- Exclude @Tag("stress") and @Tag("benchmark") tests from default builds;
+             opt in via `-Pstress` or `-Pbenchmark`. -->
+        <excludedGroups>stress,benchmark</excludedGroups>
+        <!-- Keep JNI checking enabled by default; override with `-Dsurefire.argLine=` for throughput benchmarks. -->
+        <surefire.argLine>-Xcheck:jni</surefire.argLine>
     </properties>
 
     <licenses>
@@ -103,6 +106,15 @@
 
         <dependency>
             <groupId>io.netty</groupId>
+            <artifactId>netty-buffer</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.netty</groupId>
+            <artifactId>netty-transport</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>io.netty</groupId>
             <artifactId>netty-resolver-dns</artifactId>
             <scope>runtime</scope>
         </dependency>
@@ -165,7 +177,7 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <configuration>
-                    <argLine>-Xcheck:jni</argLine>
+                    <argLine>${surefire.argLine}</argLine>
                 </configuration>
             </plugin>
         </plugins>
@@ -175,7 +187,15 @@
         <profile>
             <id>stress</id>
             <properties>
+                <excludedGroups>benchmark</excludedGroups>
+            </properties>
+        </profile>
+        <profile>
+            <id>benchmark</id>
+            <properties>
+                <groups>benchmark</groups>
                 <excludedGroups></excludedGroups>
+                <surefire.argLine></surefire.argLine>
             </properties>
         </profile>
         <profile>
