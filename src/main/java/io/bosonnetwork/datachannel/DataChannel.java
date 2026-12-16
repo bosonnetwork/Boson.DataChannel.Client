@@ -42,6 +42,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -77,6 +78,7 @@ import org.slf4j.LoggerFactory;
 import io.bosonnetwork.Id;
 import io.bosonnetwork.crypto.CryptoIdentity;
 import io.bosonnetwork.ice.Candidate;
+import io.bosonnetwork.ice.CandidateType;
 import io.bosonnetwork.ice.ComponentState;
 import io.bosonnetwork.ice.IceAgent;
 import io.bosonnetwork.ice.IceConfig;
@@ -89,6 +91,7 @@ import io.bosonnetwork.ice.PollEvent;
 import io.bosonnetwork.ice.PollEventType;
 import io.bosonnetwork.ice.RecvOutcome;
 import io.bosonnetwork.ice.SelectedPair;
+import io.bosonnetwork.ice.SelectedTurn;
 import io.bosonnetwork.ice.StunServer;
 import io.bosonnetwork.ice.TransmitInfo;
 import io.bosonnetwork.ice.TransmitRoute;
@@ -100,6 +103,7 @@ import io.bosonnetwork.quiche.Connection;
 import io.bosonnetwork.quiche.ConnectionError;
 import io.bosonnetwork.quiche.PacketHeader;
 import io.bosonnetwork.quiche.PacketType;
+import io.bosonnetwork.quiche.PathStats;
 import io.bosonnetwork.quiche.PeerVerifyMode;
 import io.bosonnetwork.quiche.Quiche;
 import io.bosonnetwork.quiche.QuicheError;
@@ -147,6 +151,7 @@ public final class DataChannel implements AutoCloseable {
 	private static final int UDP_SO_RCVBUF_BYTES = 2 * 1024 * 1024;
 	private static final int UDP_SO_SNDBUF_BYTES = 1024 * 1024;
 	private static final int STREAM_WRITE_QUANTUM = 32 * 1024;
+	private static final int MAX_LOGGED_REMOTE_CANDIDATES = 64;
 
 	// Stable virtual addresses presented to BosonQuiche so ICE candidate pair switches do not
 	// destabilize QUIC's path state.
@@ -203,13 +208,17 @@ public final class DataChannel implements AutoCloseable {
 	private boolean iceConnected;
 	private boolean initialSignalSent;
 	private boolean localGatheringComplete;
+	private int gatheredLocalCandidateCount;
 	private final List<SignalCandidate> bufferedLocalCandidates = new ArrayList<>();
 	private final List<SignalCandidate> pendingTrickleBatch = new ArrayList<>();
 	private boolean pendingTrickleEndOfCandidates;
 
 	private boolean remoteCredentialsApplied;
 	private final List<SignalCandidate> pendingRemoteCandidates = new ArrayList<>();
+	private @Nullable Set<SignalCandidate> loggedRemoteCandidates;
+	private int loggedRemoteCandidateCount;
 	private boolean pendingRemoteEndOfCandidates;
+	private boolean remoteEndOfCandidatesApplied;
 	private byte @Nullable [] remoteCertFingerprint;
 	private String negotiatedAlpn;
 
@@ -741,7 +750,7 @@ public final class DataChannel implements AutoCloseable {
 				addRemoteCandidateSafe(sc);
 			}
 			if (msg.isEndOfCandidates()) {
-				iceAgent.endOfRemoteCandidates(iceStreamId);
+				markRemoteEndOfCandidates(iceAgent);
 			}
 			driveIce();
 		} else {
@@ -786,6 +795,7 @@ public final class DataChannel implements AutoCloseable {
 			}
 			List<IceServer> servers = ar.result();
 			List<IceServer> serverList = servers == null ? Collections.emptyList() : servers;
+			log.debug("ICE servers for {}: {}", remotePeerId, serverList);
 			resolveIceServersAndBindSockets(serverList, initialRemoteCreds);
 		});
 	}
@@ -881,6 +891,8 @@ public final class DataChannel implements AutoCloseable {
 					boolean isV6 = rs.serverAddress.getAddress() instanceof Inet6Address;
 					if (rs.server.getTransport() == TransportType.UDP) {
 						if (rs.outboundIp == null) {
+							log.debug("Skipping TURN-UDP server {} for {}: no usable outbound local IP",
+									rs.serverAddress, remotePeerId);
 							continue;
 						}
 						Future<InetSocketAddress> turnBind = turnUdpBindFutures.get(turnUdpIdx++);
@@ -894,7 +906,12 @@ public final class DataChannel implements AutoCloseable {
 						}
 						turnServers.add(TurnServer.builder(TransportType.UDP, turnBind.result(),
 								rs.serverAddress, user, pass).ipv4(isV4).ipv6(isV6).build());
-					} else if (rs.server.getTransport() == TransportType.TCP && rs.outboundIp != null) {
+					} else if (rs.server.getTransport() == TransportType.TCP) {
+						if (rs.outboundIp == null) {
+							log.debug("Skipping TURN-TCP server {} for {}: no usable outbound local IP",
+									rs.serverAddress, remotePeerId);
+							continue;
+						}
 						if (user == null || pass == null) {
 							continue;
 						}
@@ -994,6 +1011,9 @@ public final class DataChannel implements AutoCloseable {
 				applyRemoteIceState(remoteCreds);
 			}
 
+			log.debug("Starting ICE gathering for {} (role={}, trickle={}, localSockets={}, stun={}, turn={})",
+					remotePeerId, offerer ? "controlling" : "controlled", config.isTrickleIce(),
+					localSockets, stunServers, turnServers);
 			agent.gatherCandidates(iceStreamId, iceComponentId, localSockets, stunServers, turnServers);
 		} catch (RuntimeException e) {
 			failChannel(new ChannelException(ChannelException.ErrorCode.ICE_FAILED,
@@ -1027,7 +1047,7 @@ public final class DataChannel implements AutoCloseable {
 		pendingRemoteCandidates.clear();
 		if (pendingRemoteEndOfCandidates) {
 			pendingRemoteEndOfCandidates = false;
-			agent.endOfRemoteCandidates(iceStreamId);
+			markRemoteEndOfCandidates(agent);
 		}
 	}
 
@@ -1038,8 +1058,35 @@ public final class DataChannel implements AutoCloseable {
 		}
 		try {
 			agent.addRemoteCandidate(iceStreamId, sc.toIceCandidate());
+			if (!remoteEndOfCandidatesApplied && log.isDebugEnabled()) {
+				Set<SignalCandidate> seen = loggedRemoteCandidates;
+				if (seen == null) {
+					seen = new LinkedHashSet<>();
+					loggedRemoteCandidates = seen;
+				}
+				if (seen.size() < MAX_LOGGED_REMOTE_CANDIDATES && seen.add(sc)) {
+					loggedRemoteCandidateCount++;
+					log.debug("ICE remote candidate for {}: {}", remotePeerId, sc);
+					if (seen.size() == MAX_LOGGED_REMOTE_CANDIDATES) {
+						log.debug("Reached remote ICE candidate debug log limit ({}) for {}; suppressing further entries",
+								MAX_LOGGED_REMOTE_CANDIDATES, remotePeerId);
+					}
+				}
+			}
 		} catch (IceException e) {
 			log.debug("Ignoring invalid remote ICE candidate {}: {}", sc, e.getMessage());
+		}
+	}
+
+	private void markRemoteEndOfCandidates(IceAgent agent) {
+		agent.endOfRemoteCandidates(iceStreamId);
+		if (!remoteEndOfCandidatesApplied) {
+			remoteEndOfCandidatesApplied = true;
+			if (log.isDebugEnabled()) {
+				log.debug("ICE remote end-of-candidates for {} ({} candidate(s))",
+						remotePeerId, loggedRemoteCandidateCount);
+			}
+			loggedRemoteCandidates = null;
 		}
 	}
 
@@ -1085,7 +1132,10 @@ public final class DataChannel implements AutoCloseable {
 					SelectedPair pair = event.selectedPair();
 					if (pair != null) {
 						this.selectedPair = pair;
-						log.debug("ICE selected pair for {}: {}", remotePeerId, pair);
+						if (log.isDebugEnabled()) {
+							log.debug("ICE selected pair for {} (path={}): {}",
+									remotePeerId, describeSelectedPath(pair), pair);
+						}
 					}
 				} else if (type == PollEventType.ALLOCATE_SOCKET) {
 					handleAllocateSocket(event);
@@ -1152,6 +1202,15 @@ public final class DataChannel implements AutoCloseable {
 			log.debug("Skipping non-packable ICE candidate {}: {}", candidate, e.getMessage());
 			return;
 		}
+		gatheredLocalCandidateCount++;
+		if (log.isDebugEnabled()) {
+			InetSocketAddress related = candidate.relatedAddress();
+			if (related != null) {
+				log.debug("ICE local candidate for {}: {} (related={})", remotePeerId, candidate, related);
+			} else {
+				log.debug("ICE local candidate for {}: {}", remotePeerId, candidate);
+			}
+		}
 		if (!initialSignalSent) {
 			bufferedLocalCandidates.add(sc);
 		} else if (config.isTrickleIce()) {
@@ -1164,6 +1223,8 @@ public final class DataChannel implements AutoCloseable {
 			return;
 		}
 		localGatheringComplete = true;
+		log.debug("ICE local candidate gathering complete for {} ({} candidate(s), {} ms)",
+				remotePeerId, gatheredLocalCandidateCount, elapsedMs());
 		IceAgent agent = iceAgent;
 		if (agent != null) {
 			agent.endOfLocalCandidates(iceStreamId);
@@ -1230,8 +1291,12 @@ public final class DataChannel implements AutoCloseable {
 			IceAgent agent = iceAgent;
 			if (agent != null) {
 				SelectedPair pair = agent.selectedPair(iceStreamId, iceComponentId);
-				if (pair != null) {
+				if (pair != null && !pair.equals(this.selectedPair)) {
 					this.selectedPair = pair;
+					if (log.isDebugEnabled()) {
+						log.debug("ICE selected pair for {} (path={}): {}",
+								remotePeerId, describeSelectedPath(pair), pair);
+					}
 				}
 			}
 			if (!iceConnected) {
@@ -1300,6 +1365,7 @@ public final class DataChannel implements AutoCloseable {
 			}
 			NetSocket socket = ar.result();
 			InetSocketAddress actualLocal = toInetSocketAddress(socket.localAddress());
+			log.debug("TURN TCP connected for {}: {} -> {}", remotePeerId, actualLocal, to);
 			SocketTuple tuple = new SocketTuple(actualLocal, to);
 			tcpSockets.put(tuple, socket);
 			tcpClients.put(tuple, client);
@@ -1801,6 +1867,14 @@ public final class DataChannel implements AutoCloseable {
 		cancelTimer(connectTimerId);
 		connectTimerId = -1L;
 		armKeepaliveTimer();
+
+		if (log.isDebugEnabled()) {
+			SelectedPair pair = this.selectedPair;
+			log.debug("DataChannel connected to {} in {} ms (alpn={}, path={}, rtt={}, cc={})",
+					remotePeerId, elapsedMs(), negotiatedAlpn,
+					pair != null ? describeSelectedPath(pair) : "unknown",
+					formatInitialRtt(conn), config.getCongestionControl());
+		}
 
 		transitionTo(ChannelState.CONNECTED);
 		readyPromise.tryComplete(this);
@@ -2535,6 +2609,27 @@ public final class DataChannel implements AutoCloseable {
 		if (cause != null && terminalCause == null) {
 			terminalCause = cause;
 		}
+		if (log.isDebugEnabled()) {
+			if (cause instanceof ChannelException ce) {
+				long errCode = ce.getApplicationErrorCode() != 0L ? ce.getApplicationErrorCode() : appErrorCode;
+				if (errCode != 0L) {
+					log.debug("Closing DataChannel to {} after {} ms (state={}, code={}, appErrorCode={})",
+							remotePeerId, elapsedMs(), state, ce.getCode(), errCode);
+				} else {
+					log.debug("Closing DataChannel to {} after {} ms (state={}, code={})",
+							remotePeerId, elapsedMs(), state, ce.getCode());
+				}
+			} else if (cause != null) {
+				log.debug("Closing DataChannel to {} after {} ms (state={}, error={})",
+						remotePeerId, elapsedMs(), state, cause.getClass().getSimpleName());
+			} else if (appErrorCode != 0L) {
+				log.debug("Closing DataChannel to {} after {} ms (state={}, appErrorCode={})",
+						remotePeerId, elapsedMs(), state, appErrorCode);
+			} else {
+				log.debug("Closing DataChannel to {} after {} ms (state={})",
+						remotePeerId, elapsedMs(), state);
+			}
+		}
 		transitionTo(ChannelState.CLOSING);
 
 		cancelTimer(connectTimerId);
@@ -2544,6 +2639,15 @@ public final class DataChannel implements AutoCloseable {
 		cancelQuicTimer();
 
 		Connection conn = quicConn;
+		if (log.isDebugEnabled() && quicEstablished && conn != null) {
+			try {
+				Stats stats = conn.stats();
+				log.debug("DataChannel summary for {} (sent={} pkts/{} B, recv={} pkts/{} B, lost={}, retrans={})",
+						remotePeerId, stats.sent(), stats.sentBytes(), stats.recv(), stats.recvBytes(),
+						stats.lost(), stats.retrans());
+			} catch (RuntimeException ignored) {
+			}
+		}
 		if (conn != null && !conn.isClosed() && !conn.isDraining()) {
 			try {
 				conn.close(true, appErrorCode, reason.getBytes(StandardCharsets.UTF_8));
@@ -2674,6 +2778,7 @@ public final class DataChannel implements AutoCloseable {
 			client.close();
 		}
 		pendingNetClients.clear();
+		loggedRemoteCandidates = null;
 
 		Throwable cause = terminalCause;
 		ChannelException streamCloseErr = cause instanceof ChannelException ce
@@ -2748,6 +2853,35 @@ public final class DataChannel implements AutoCloseable {
 	private long nowNanos() {
 		long delta = MonotonicClock.elapsedNanos() - startNanos;
 		return delta < 0L ? 0L : delta;
+	}
+
+	private long elapsedMs() {
+		return TimeUnit.NANOSECONDS.toMillis(nowNanos());
+	}
+
+	private static String describeSelectedPath(SelectedPair pair) {
+		Candidate local = pair.local();
+		Candidate remote = pair.remote();
+		SelectedTurn localTurn = pair.localTurn();
+		boolean localRelayed = localTurn != null
+				|| (local != null && local.type() == CandidateType.RELAYED);
+		boolean remoteRelayed = remote != null && remote.type() == CandidateType.RELAYED;
+		String localDesc = local != null ? local.type().name() : "UNKNOWN";
+		if (localTurn != null) {
+			localDesc = localDesc + "/TURN-" + localTurn.transport();
+		}
+		String remoteDesc = remote != null ? remote.type().name() : "UNKNOWN";
+		return (localRelayed || remoteRelayed ? "relayed" : "direct")
+				+ " (" + localDesc + " <-> " + remoteDesc + ")";
+	}
+
+	private static String formatInitialRtt(Connection conn) {
+		try {
+			PathStats ps = conn.pathStats(0);
+			return String.format(Locale.ROOT, "%.1f ms", ps.rtt() / 1_000_000.0);
+		} catch (RuntimeException e) {
+			return "n/a";
+		}
 	}
 
 	private List<InetAddress> selectLocalBindAddresses() throws SocketException {

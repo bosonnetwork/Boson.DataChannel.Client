@@ -88,6 +88,7 @@ public final class BosonIceServerProvider implements IceServerProvider, AutoClos
 	private final String host;
 	private final int port;
 	private final @Nullable SocketAddress serverOverride;
+	private final String credentialsUrl;
 	private final AccessTokenSource tokenSource;
 	private volatile boolean closed;
 
@@ -119,6 +120,10 @@ public final class BosonIceServerProvider implements IceServerProvider, AutoClos
 		this.basePath = url.getPath().replaceAll("/+$", "");
 		this.serverOverride = builder.resolveToAddress != null
 				? SocketAddress.inetSocketAddress(builder.resolveToAddress) : null;
+		String hostForUrl = this.host.indexOf(':') >= 0 && !this.host.startsWith("[")
+				? "[" + this.host + "]" : this.host;
+		this.credentialsUrl = protocol + "://" + hostForUrl + ":" + this.port + this.basePath + CREDENTIALS_PATH
+				+ (this.serverOverride != null ? " (resolved=" + this.serverOverride + ")" : "");
 
 		HttpClientOptions options = new HttpClientOptions()
 				.setSsl(ssl)
@@ -293,6 +298,7 @@ public final class BosonIceServerProvider implements IceServerProvider, AutoClos
 				return context.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
 						"TURN credential response contained no supported stun/turn URIs"));
 			}
+			log.debug("Fetched {} ICE server(s) from {}", servers.size(), credentialsUrl);
 			return context.succeededFuture(Collections.unmodifiableList(servers));
 		} catch (RuntimeException e) {
 			return context.failedFuture(new ChannelException(ChannelException.ErrorCode.TURN_ERROR,

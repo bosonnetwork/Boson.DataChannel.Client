@@ -257,6 +257,14 @@ class SignalCodecTest {
 		assertThrows(IllegalArgumentException.class, () -> IceServer.parseUri("stun:2001:db8::1", null, null));
 		assertThrows(IllegalArgumentException.class,
 				() -> IceServer.parseUri("turn:2001:db8::1?transport=udp", "u", "p"));
+
+		IceServer v6Stun = IceServer.parseUri("stun:[2001:db8::1]:3478", null, null);
+		assertEquals("stun:[2001:db8::1]:3478?transport=udp", v6Stun.toString());
+
+		IceServer v6Turn = IceServer.parseUri("turn:[2001:db8::1]:3478?transport=tcp", "secret-user", "secret-pass");
+		assertEquals("turn:[2001:db8::1]:3478?transport=tcp", v6Turn.toString());
+		assertFalse(v6Turn.toString().contains("secret-user"));
+		assertFalse(v6Turn.toString().contains("secret-pass"));
 	}
 
 	@Test
