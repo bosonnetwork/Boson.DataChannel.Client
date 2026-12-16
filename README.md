@@ -96,14 +96,14 @@ must include the matching native runtime artifacts for their target platform.
 <dependency>
     <groupId>io.bosonnetwork</groupId>
     <artifactId>boson-quiche-native</artifactId>
-    <version>0.30.1.2-SNAPSHOT</version>
+    <version>0.30.1.2</version>
     <classifier>linux-x86_64</classifier>
     <scope>runtime</scope>
 </dependency>
 <dependency>
     <groupId>io.bosonnetwork</groupId>
     <artifactId>boson-ice-native</artifactId>
-    <version>0.4.3.1-SNAPSHOT</version>
+    <version>0.4.3.1</version>
     <classifier>linux-x86_64</classifier>
     <scope>runtime</scope>
 </dependency>
@@ -113,8 +113,8 @@ must include the matching native runtime artifacts for their target platform.
 
 ```kotlin
 implementation("io.bosonnetwork:boson-datachannel:3.2.2-SNAPSHOT")
-runtimeOnly("io.bosonnetwork:boson-quiche-android:0.30.1.2-SNAPSHOT")
-runtimeOnly("io.bosonnetwork:boson-ice-android:0.4.3.1-SNAPSHOT")
+runtimeOnly("io.bosonnetwork:boson-quiche-android:0.30.1.2")
+runtimeOnly("io.bosonnetwork:boson-ice-android:0.4.3.1")
 ```
 
 ## Usage
