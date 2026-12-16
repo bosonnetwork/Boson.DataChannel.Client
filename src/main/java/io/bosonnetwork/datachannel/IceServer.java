@@ -274,7 +274,9 @@ public final class IceServer {
 
 	@Override
 	public String toString() {
-		return (turn ? "turn:" : "stun:") + host + ":" + port + "?transport="
+		String formattedHost = host.indexOf(':') >= 0 && !host.startsWith("[")
+				? "[" + host + "]" : host;
+		return (turn ? "turn:" : "stun:") + formattedHost + ":" + port + "?transport="
 				+ transport.name().toLowerCase(Locale.ROOT);
 	}
 }

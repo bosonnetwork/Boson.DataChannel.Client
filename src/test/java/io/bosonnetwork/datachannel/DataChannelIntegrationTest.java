@@ -49,6 +49,10 @@ import java.util.function.BiFunction;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.AppenderBase;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
@@ -60,6 +64,7 @@ import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 
 import io.bosonnetwork.Id;
 import io.bosonnetwork.crypto.CryptoIdentity;
@@ -3417,6 +3422,248 @@ class DataChannelIntegrationTest {
 
 			aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
 			bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+		}
+	}
+
+	@Test
+	void debugLogsCoverIceServersCandidatesPathAndRedactCredentials() throws Exception {
+		Logger dcLogger = (Logger) LoggerFactory.getLogger(DataChannel.class);
+		Level previousLevel = dcLogger.getLevel();
+		List<String> messages = new CopyOnWriteArrayList<>();
+		AppenderBase<ILoggingEvent> appender = new AppenderBase<>() {
+			@Override
+			protected void append(ILoggingEvent eventObject) {
+				messages.add(eventObject.getFormattedMessage());
+			}
+		};
+		appender.start();
+		dcLogger.addAppender(appender);
+		dcLogger.setLevel(Level.DEBUG);
+
+		try {
+			CryptoIdentity alice = new CryptoIdentity();
+			CryptoIdentity bob = new CryptoIdentity();
+			InMemorySignalingBus bus = newBus();
+
+			String secretUser = "secret-turn-user";
+			String secretPass = "secret-turn-password";
+			InetAddress localIp = localNonLoopbackIpv4();
+			try (LocalTurnUdpServer turn = LocalTurnUdpServer.start(vertx, localIp, "boson-realm", secretUser, secretPass)) {
+				IceServer turnServer = IceServer.turn(localIp.getHostAddress(), turn.getPort(),
+						TransportType.UDP, secretUser, secretPass);
+
+				DataChannelConfig aliceRelayOnly = DataChannelConfig.builder()
+						.connectTimeout(Duration.ofSeconds(15))
+						.enableHostCandidates(false)
+						.build();
+				DataChannelConfig bobHostOnly = loopbackConfig();
+
+				try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
+						.userId(alice.getId())
+						.deviceIdentity(alice)
+						.iceServerProvider(IceServerProvider.of(List.of(turnServer)))
+						.config(aliceRelayOnly)
+						.build();
+					DataChannelManager bobMgr = DataChannelManager.builder(vertx, bus.endpoint(bob.getId()))
+							.userId(bob.getId())
+							.deviceIdentity(bob)
+							.config(bobHostOnly)
+							.incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {}))
+							.build()) {
+
+					DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {})
+							.get(15, TimeUnit.SECONDS);
+					aliceCh.close(0L, "done").get(5, TimeUnit.SECONDS);
+					bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+				}
+			}
+
+			assertTrue(messages.stream().anyMatch(m -> m.contains("ICE servers for ") && m.contains("turn:")),
+					"Expected ICE servers debug log");
+			assertTrue(messages.stream().anyMatch(m -> m.contains("Starting ICE gathering for ")
+							&& m.contains("role=controlling") && m.contains("TurnServer[UDP ")),
+					"Expected ICE gathering start debug log with resolved TURN server");
+			assertTrue(messages.stream().anyMatch(m -> m.contains("ICE local candidate for ")
+							&& m.contains("type=RELAYED") && m.contains("(related=")),
+					"Expected gathered local RELAYED candidate debug log with related address");
+			assertTrue(messages.stream().anyMatch(m -> m.contains("ICE local candidate gathering complete for ")),
+					"Expected local candidate gathering completion debug log");
+			assertTrue(messages.stream().anyMatch(m -> m.contains("ICE remote candidate for ")),
+					"Expected remote candidate debug log");
+			assertTrue(messages.stream().anyMatch(m -> m.contains("ICE remote end-of-candidates for ")),
+					"Expected remote end-of-candidates debug log");
+			assertTrue(messages.stream().anyMatch(m -> m.contains("ICE selected pair for ")
+							&& m.contains("(path=relayed (RELAYED/TURN-UDP <-> ")),
+					"Expected selected pair debug log with relayed path summary");
+			assertTrue(messages.stream().anyMatch(m -> m.contains("DataChannel connected to ")
+							&& m.contains("path=relayed (RELAYED/TURN-UDP <-> ")
+							&& m.contains("rtt=") && m.contains("cc=")),
+					"Expected connected summary debug log with path, RTT, and congestion control");
+			assertTrue(messages.stream().anyMatch(m -> m.contains("Closing DataChannel to ")),
+					"Expected channel close debug log");
+			assertTrue(messages.stream().anyMatch(m -> m.contains("DataChannel summary for ")),
+					"Expected QUIC transfer summary debug log on close");
+
+			for (String m : messages) {
+				assertFalse(m.contains(secretUser), "TURN username must never appear in logs: " + m);
+				assertFalse(m.contains(secretPass), "TURN password must never appear in logs: " + m);
+			}
+		} finally {
+			dcLogger.detachAppender(appender);
+			appender.stop();
+			dcLogger.setLevel(previousLevel);
+		}
+	}
+
+	@Test
+	void debugLogsRedactTurnFailureReasonAndBoundRemoteCandidateTracking() throws Exception {
+		Logger dcLogger = (Logger) LoggerFactory.getLogger(DataChannel.class);
+		Level previousLevel = dcLogger.getLevel();
+		List<String> messages = new CopyOnWriteArrayList<>();
+		AppenderBase<ILoggingEvent> appender = new AppenderBase<>() {
+			@Override
+			protected void append(ILoggingEvent eventObject) {
+				messages.add(eventObject.getFormattedMessage());
+			}
+		};
+		appender.start();
+		dcLogger.addAppender(appender);
+		dcLogger.setLevel(Level.DEBUG);
+
+		try {
+			CryptoIdentity alice = new CryptoIdentity();
+			CryptoIdentity bob = new CryptoIdentity();
+			InMemorySignalingBus bus = newBus();
+
+			// 1. Failing TURN credential fetch must log structured error code without raw HTTP body.
+			String sensitiveBody = "sensitive-turn-body-secret-12345";
+			IceServerProvider failingProvider = () -> CompletableFuture.failedFuture(
+					new ChannelException(ChannelException.ErrorCode.TURN_ERROR,
+							"TURN credential endpoint returned HTTP 500: " + sensitiveBody));
+			try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus.endpoint(alice.getId()))
+					.userId(alice.getId())
+					.deviceIdentity(alice)
+					.iceServerProvider(failingProvider)
+					.config(loopbackConfig())
+					.build()) {
+				CompletionException ex = assertThrows(CompletionException.class,
+						() -> aliceMgr.openChannel(bob.getId(), new DataChannelListener() {}).join());
+				assertInstanceOf(ChannelException.class, ex.getCause());
+				assertEquals(ChannelException.ErrorCode.TURN_ERROR, ((ChannelException) ex.getCause()).getCode());
+				aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+			}
+
+			assertTrue(messages.stream().anyMatch(m -> m.contains("Closing DataChannel to ")
+							&& m.contains("code=TURN_ERROR")),
+					"Expected structured TURN_ERROR close debug log");
+			for (String m : messages) {
+				assertFalse(m.contains(sensitiveBody),
+						"Raw TURN failure body must never appear in debug logs: " + m);
+			}
+
+			// 2. Remote candidate debug tracking is bounded and ignores late post-EOC candidates.
+			messages.clear();
+			InMemorySignalingBus bus2 = newBus();
+			SignalingChannel bobEndpoint = bus2.endpoint(bob.getId());
+			CompletableFuture<DataChannel> bobChannelFuture = new CompletableFuture<>();
+			try (DataChannelManager aliceMgr = DataChannelManager.builder(vertx, bus2.endpoint(alice.getId()))
+					.userId(alice.getId())
+					.deviceIdentity(alice)
+					.config(loopbackConfig())
+					.build();
+				DataChannelManager bobMgr = DataChannelManager.builder(vertx, bobEndpoint)
+						.userId(bob.getId())
+						.deviceIdentity(bob)
+						.config(loopbackConfig())
+						.incomingOfferHandler(offer -> offer.accept(new DataChannelListener() {})
+								.thenAccept(bobChannelFuture::complete))
+						.build()) {
+
+				DataChannel aliceCh = aliceMgr.openChannel(bob.getId(), new DataChannelListener() {})
+						.get(15, TimeUnit.SECONDS);
+				DataChannel bobCh = bobChannelFuture.get(15, TimeUnit.SECONDS);
+
+				// After EOC, late distinct candidates must not be logged or retained.
+				InetAddress lateIp = InetAddress.getByName("198.51.100.99");
+				SignalCandidate lateCandidate = new SignalCandidate(1, CandidateType.HOST, TransportType.UDP,
+						100L, new InetSocketAddress(lateIp, 54321));
+				bobCh.handleSignal(SignalMessage.builder(SignalType.CANDIDATES, bobCh.getSessionId())
+						.candidates(List.of(lateCandidate))
+						.build());
+				CountDownLatch bobDrained = new CountDownLatch(1);
+				bobCh.runOnContext(bobDrained::countDown);
+				assertTrue(bobDrained.await(5, TimeUnit.SECONDS));
+
+				assertFalse(messages.stream().anyMatch(m -> m.contains("198.51.100.99:54321")),
+						"Late candidate after remote end-of-candidates must not be logged");
+
+				// Also verify pre-EOC flood is capped at 64 entries.
+				messages.clear();
+				CompletableFuture<Void> floodAccepted = new CompletableFuture<>();
+				CryptoIdentity carol = new CryptoIdentity();
+				InMemorySignalingBus bus3 = newBus();
+				try (DataChannelManager carolMgr = DataChannelManager.builder(vertx, bus3.endpoint(carol.getId()))
+						.userId(carol.getId())
+						.deviceIdentity(carol)
+						.config(loopbackConfig())
+						.incomingOfferHandler(offer -> {
+							offer.accept(new DataChannelListener() {});
+							floodAccepted.complete(null);
+						})
+						.build()) {
+					List<SignalCandidate> firstBatch = new java.util.ArrayList<>(40);
+					List<SignalCandidate> secondBatch = new java.util.ArrayList<>(40);
+					InetAddress floodIp = InetAddress.getByName("198.51.100.10");
+					for (int i = 0; i < 40; i++) {
+						firstBatch.add(new SignalCandidate(1, CandidateType.HOST, TransportType.UDP,
+								1000L + i, new InetSocketAddress(floodIp, 20000 + i)));
+						secondBatch.add(new SignalCandidate(1, CandidateType.HOST, TransportType.UDP,
+								2000L + i, new InetSocketAddress(floodIp, 21000 + i)));
+					}
+					String floodSessionId = StringUtils.random(16);
+					SignalingChannel aliceFloodEp = bus3.endpoint(alice.getId());
+					SignalMessage floodOffer = SignalMessage.builder(SignalType.OFFER, floodSessionId)
+							.iceCredentials("ufrag1234", "password1234567890123456")
+							.certFingerprint(new byte[32])
+							.candidates(firstBatch)
+							.endOfCandidates(false)
+							.tieBreaker(1L)
+							.createdAt(System.currentTimeMillis() / 1000L)
+							.build();
+					aliceFloodEp.send(carol.getId(), floodOffer).get(5, TimeUnit.SECONDS);
+					floodAccepted.get(5, TimeUnit.SECONDS);
+					aliceFloodEp.send(carol.getId(), SignalMessage.builder(SignalType.CANDIDATES, floodSessionId)
+							.candidates(secondBatch)
+							.endOfCandidates(false)
+							.build()).get(5, TimeUnit.SECONDS);
+
+					// Wait for Carol's ICE agent startup to process the queued candidates.
+					long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+					while (System.nanoTime() < deadline) {
+						if (messages.stream().anyMatch(m ->
+								m.contains("Reached remote ICE candidate debug log limit (64)"))) {
+							break;
+						}
+						Thread.sleep(20);
+					}
+					long remoteCandCount = messages.stream()
+							.filter(m -> m.contains("ICE remote candidate for "))
+							.count();
+					assertEquals(64L, remoteCandCount, "Remote candidate debug logs must be capped at 64");
+					assertTrue(messages.stream().anyMatch(m ->
+									m.contains("Reached remote ICE candidate debug log limit (64)")),
+							"Expected remote candidate debug log limit notice");
+					carolMgr.closeAll().get(5, TimeUnit.SECONDS);
+				}
+
+				aliceCh.close(0L, "done").get(5, TimeUnit.SECONDS);
+				aliceMgr.closeAll().get(5, TimeUnit.SECONDS);
+				bobMgr.closeAll().get(5, TimeUnit.SECONDS);
+			}
+		} finally {
+			dcLogger.detachAppender(appender);
+			appender.stop();
+			dcLogger.setLevel(previousLevel);
 		}
 	}
 
